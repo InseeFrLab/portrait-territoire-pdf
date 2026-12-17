@@ -31,7 +31,7 @@ jobs:
         shell: bash
     steps:
       - name: Récupère le projet
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       # Installe R, avec les packages deja compiles de Posit Public Package Manager
       - name: Installe R
@@ -68,7 +68,7 @@ jobs:
           cp -r output/index.html output/index_files public/
 
       - name: Prépare la mise en ligne
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: public
 
@@ -82,4 +82,4 @@ jobs:
     steps:
       - name: Met la page en ligne
         id: mise-en-ligne
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
