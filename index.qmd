@@ -485,8 +485,8 @@ zone_apercu = {
   const vide = html`<div class="vide">
     <p>Cet outil permet de produire en PDF un portrait du territoire de son choix (une commune, une
     intercommunalité, un département, etc.), en vue d’une impression format A4 à A0.</p>
-    <p>Un portrait tient sur une ou deux pages en fonction de la taille du territoire choisi&nbsp;: chiffres
-    clés, graphiques et carte.</p>
+    <p>Le portrait d'un territoire de plus de 2&nbsp;000&nbsp;habitants présente chiffres clés, carte et graphiques sur deux pages&nbsp;; 
+    en dessous de ce seuil, seule la première page est disponible.</p>
     <p>La génération du PDF se fait en quelques secondes, à la volée dans le navigateur, à partir des
     données diffusées par l’Insee sur le
     <a href="https://catalogue-donnees.insee.fr/" target="_blank" rel="noopener">catalogue de données Melodi</a>
