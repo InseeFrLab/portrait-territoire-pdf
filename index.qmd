@@ -1,0 +1,2788 @@
+---
+pagetitle: "Générateur de portrait de territoire imprimable"
+lang: fr
+format:
+  html:
+    page-layout: full
+---
+
+::: {.content-hidden when-format="html"}
+## Données transmises à la page (R)
+:::
+
+```{r}
+#| label: donnees-page
+# Prepare, au rendu de la page, ce qu'elle transmet au navigateur : les types de
+# territoire et la liste des territoires, la correspondance des DS Melodi, le code Typst, la configuration de
+# Cartofine, la mer autour de la France, les polices et les pictogrammes. Le
+# navigateur n'a ensuite plus besoin de R
+
+#' Lit le libelle des territoires dans la table d'appartenance
+#'
+#' Prend le libelle des communes et arrondissements municipaux eux-memes, puis
+#' celui de leurs territoires d'appartenance (EPCI, departement, region...) ; la
+#' France n'y figure pas, son libelle est ecrit ici. Garde un seul libelle par
+#' territoire. Sert a la liste des territoires proposes par la page.
+#'
+#' @param table_appartenance Table d'appartenance geographique
+#'   (data/tag_AAAA.rds, AAAA etant le millesime).
+#' @return Un tibble, une ligne par territoire : GEO_OBJECT, GEO et GEO_LABEL.
+lire_libelles <- function(table_appartenance) {
+  dplyr::bind_rows(
+    dplyr::distinct(table_appartenance, GEO_OBJECT, GEO, GEO_LABEL),
+    dplyr::distinct(
+      table_appartenance,
+      GEO_OBJECT = GEO_OBJECT_END, GEO = GEO_END, GEO_LABEL = GEO_END_LABEL
+    ),
+    tibble::tibble(
+      GEO_OBJECT = "FRANCE", GEO = c("F", "FM"), GEO_LABEL = c("France", "France métropolitaine")
+    )
+  ) |>
+    dplyr::distinct(GEO_OBJECT, GEO, .keep_all = TRUE)
+}
+
+# Donne le dossier des donnees lues au rendu (table d'appartenance, mer), fabriquees
+# par les scripts de data-raw/
+dossier_donnees <- here::here("data")
+
+# Choisit le millesime de la table d'appartenance : NULL pour le plus recent
+# present dans data/, ou une annee ("2026") pour en forcer un, par exemple pour un test
+millesime_tag <- NULL
+
+# Lit la table d'appartenance du millesime choisi parmi les fichiers
+# data/tag_AAAA.rds ; s'arrete si aucune table n'est presente ou si le millesime
+# demande manque
+millesimes_tag <- list.files(dossier_donnees, pattern = "^tag_[0-9]{4}[.]rds$") |>
+  sub(pattern = "^tag_([0-9]{4})[.]rds$", replacement = "\\1")
+if (length(millesimes_tag) == 0) {
+  cli::cli_abort("Aucune table d'appartenance data/tag_AAAA.rds\u00a0: lancer data-raw/tag.R.")
+}
+millesime_lu <- if (is.null(millesime_tag)) max(millesimes_tag) else millesime_tag
+if (!millesime_lu %in% millesimes_tag) {
+  cli::cli_abort(
+    "Table d'appartenance {millesime_lu} absente de data/ (millésimes présents\u00a0: {paste(millesimes_tag, collapse = ', ')})."
+  )
+}
+table_appartenance <- readRDS(file.path(dossier_donnees, glue::glue("tag_{millesime_lu}.rds")))
+
+# Definit les niveaux de territoire proposes par la page, ceux du portrait, avec le nom
+# de chaque type, dans l'ordre ou la recherche les propose
+niveaux <- tibble::tribble(
+  ~GEO_OBJECT, ~NOM,
+  "COM", "Commune",
+  "ARM", "Arrondissement municipal",
+  "EPCI", "Intercommunalité",
+  "DEP", "Département",
+  "REG", "Région",
+  "FRANCE", "France",
+  "ARR", "Arrondissement",
+  "ZE2020", "Zone d’emploi",
+  "BV2022", "Bassin de vie",
+  "UU2020", "Unité urbaine",
+  "AAV2020", "Aire d’attraction des villes"
+)
+
+# Ajoute le departement des communes et des arrondissements municipaux, qui donne
+# leur zone de comparaison ; vide pour les autres niveaux
+departements <- table_appartenance |>
+  dplyr::filter(GEO_OBJECT %in% c("COM", "ARM"), GEO_OBJECT_END == "DEP") |>
+  dplyr::distinct(GEO_OBJECT, GEO, DEP = GEO_END)
+# Donne, pour chaque commune de la table d'appartenance, le code de son territoire
+# d'un niveau donne (departement, region...)
+lire_appartenance_communes <- function(niveau) {
+  table_appartenance |>
+    dplyr::filter(GEO_OBJECT == "COM", GEO_OBJECT_END == niveau) |>
+    dplyr::distinct(GEO, GEO_END)
+}
+# Ajoute aux regions la liste de leurs departements, separes par une espace, d'apres
+# les communes de la table d'appartenance : la carte d'une region les trace en gris ;
+# vide pour les autres niveaux
+departements_regions <- dplyr::inner_join(
+  lire_appartenance_communes("DEP"),
+  lire_appartenance_communes("REG"),
+  by = "GEO",
+  suffix = c("_DEP", "_REG")
+) |>
+  dplyr::distinct(GEO = GEO_END_REG, DEP_REGION = GEO_END_DEP) |>
+  dplyr::arrange(DEP_REGION) |>
+  dplyr::summarise(DEPARTEMENTS = paste(DEP_REGION, collapse = " "), .by = GEO) |>
+  dplyr::mutate(GEO_OBJECT = "REG")
+
+# Ajoute aux communes et aux arrondissements municipaux leur EPCI, d'apres la table
+# d'appartenance : la carte de l'intercommunalite s'en sert ; vide pour les autres
+# niveaux et pour les communes sans EPCI
+epci_communes <- table_appartenance |>
+  dplyr::filter(
+    GEO_OBJECT %in% c("COM", "ARM"),
+    GEO_OBJECT_END == "EPCI",
+    GEO_END != "ZZZZZZZZZ"
+  ) |>
+  dplyr::distinct(GEO_OBJECT, GEO, EPCI = GEO_END)
+
+# Liste les territoires proposes avec leur libelle : les communes et les
+# arrondissements municipaux de la table d'appartenance, leurs territoires
+# d'appartenance, puis la France, pour les niveaux proposes seulement ; ecarte le code
+# des communes sans EPCI. Leur ajoute leur departement, les departements des regions
+# et l'EPCI des communes
+territoires <- lire_libelles(table_appartenance) |>
+  dplyr::filter(GEO_OBJECT %in% niveaux$GEO_OBJECT, GEO != "ZZZZZZZZZ") |>
+  dplyr::left_join(departements, by = c("GEO_OBJECT", "GEO")) |>
+  dplyr::left_join(departements_regions, by = c("GEO_OBJECT", "GEO")) |>
+  dplyr::left_join(epci_communes, by = c("GEO_OBJECT", "GEO")) |>
+  dplyr::mutate(
+    DEP = dplyr::coalesce(DEP, ""),
+    DEPARTEMENTS = dplyr::coalesce(DEPARTEMENTS, ""),
+    EPCI = dplyr::coalesce(EPCI, "")
+  ) |>
+  dplyr::arrange(GEO_OBJECT, GEO_LABEL)
+
+# Lit la correspondance entre les donnees du portrait et les DS Melodi
+correspondance <- readr::read_delim(
+  here::here("config", "correspondance_ds.csv"),
+  delim = ";",
+  col_types = readr::cols(.default = readr::col_character())
+)
+
+# Lit le code Typst du portrait, en texte
+code_typst <- paste(
+  readLines(here::here("typst", "portrait.typ"), encoding = "UTF-8"),
+  collapse = "\n"
+)
+
+# Lit la configuration de Cartofine (config/configuration_cartofine.js, fabrique par
+# data-raw/creer_configuration_cartofine.R : indicateurs, sources des carreaux, fonds
+# de carte), en texte : le navigateur l'execute, comme le fait Cartofine
+configuration_cartofine <- paste(
+  readLines(here::here("config", "configuration_cartofine.js"), encoding = "UTF-8", warn = FALSE),
+  collapse = "\n"
+)
+
+# Lit la mer autour de la France (data/mer.gpkg, fabrique par data-raw/creer_mer.R),
+# en degres et en GeoJSON : la carte la dessine sous le fond IGN, pour colorer la mer
+# que le Plan IGN laisse en blanc au-dela de sa couverture. Arrondit les coordonnees
+# a 4 decimales (une dizaine de metres) : la mer s'arrete de toute facon a 1 km des
+# cotes
+fichier_mer <- tempfile(fileext = ".geojson")
+sf::st_read(file.path(dossier_donnees, "mer.gpkg"), quiet = TRUE) |>
+  sf::st_transform(4326) |>
+  sf::st_write(fichier_mer, driver = "GeoJSON",
+               layer_options = "COORDINATE_PRECISION=4", quiet = TRUE)
+mer_geojson <- paste(readLines(fichier_mer, encoding = "UTF-8", warn = FALSE), collapse = "\n")
+
+# Lit les polices du projet, en base64 : le navigateur les donne a typst.ts, qui
+# n'en utilise pas d'autre
+fichiers_polices <- list.files(
+  here::here("fonts"), pattern = "\\.(ttf|otf)$", ignore.case = TRUE, full.names = TRUE
+)
+polices <- purrr::map_chr(fichiers_polices, \(fichier) {
+  jsonlite::base64_enc(readBin(fichier, "raw", file.size(fichier)))
+})
+
+# Lit les pictogrammes et images de img/, en texte, sous leur chemin dans le projet
+fichiers_img <- list.files(here::here("img"), pattern = "\\.svg$")
+images <- tibble::tibble(
+  chemin = file.path("img", fichiers_img),
+  contenu = purrr::map_chr(fichiers_img, \(fichier) {
+    paste(
+      readLines(here::here("img", fichier), encoding = "UTF-8", warn = FALSE),
+      collapse = "\n"
+    )
+  })
+)
+
+# Transmet ces objets aux blocs OJS de la page
+ojs_define(niveaux, territoires, correspondance, code_typst, configuration_cartofine, mer_geojson, polices, images)
+```
+
+```{=html}
+<style>
+/* Retire les marges que Quarto met autour du contenu de la page */
+#quarto-content main { padding: 0 !important; margin: 0 !important; max-width: none !important; }
+/* Dessine le bandeau bleu : logo, titre et liens vers le depot du projet */
+.entete-portrait { display: flex; align-items: center; gap: 14px; height: 56px; padding: 0 24px; background: #001E63; color: white; }
+.entete-portrait .marque { background: white; color: #001E63; font-weight: 800; font-size: 15px; padding: 3px 8px; border-radius: 4px; }
+/* Dessine le logo de l'Insee sur une pastille blanche ; retire les marges blanches
+   du dessin, qui deborde de la pastille */
+.entete-portrait .marque.avec-logo { height: 40px; padding: 0; border-radius: 5px; display: flex; align-items: center; overflow: hidden; }
+.entete-portrait .marque.avec-logo img { height: 72px; margin: 0 -14px; }
+.entete-portrait .titre { font-size: 18px; font-weight: 600; }
+.entete-portrait .liens { margin-left: auto; display: flex; gap: 22px; font-size: 13px; }
+.entete-portrait .liens a { display: inline-flex; align-items: center; gap: 6px; color: white; opacity: .85; text-decoration: none; }
+.entete-portrait .liens a:hover { opacity: 1; text-decoration: underline; }
+/* Met la page en deux colonnes : bande des choix a gauche (.bande), apercu a droite
+   (.apercu) */
+.page-portrait { display: grid; grid-template-columns: 400px 1fr; min-height: calc(100vh - 56px); }
+.bande { background: #F7F8FB; border-right: 1px solid #D9DDE5; padding: 20px 22px; display: flex; flex-direction: column; gap: 14px; }
+/* Dessine les blocs de la bande des choix et leur titre */
+.bloc { background: white; border: 1px solid #E1E5EC; border-radius: 10px; padding: 14px 16px; }
+.bloc > p:first-child { margin: 0 0 6px; font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: .6px; color: #001E63; }
+/* Dessine le fond de la colonne de l'apercu */
+.apercu { background: #EEF0F4; padding: 16px 28px 20px; }
+/* Dessine l'apercu : ligne d'etat centree au-dessus, en grand pendant la mise a jour,
+   PDF sur toute la hauteur de la fenetre */
+.zone-apercu { display: flex; flex-direction: column; gap: 10px; height: calc(100vh - 56px - 36px); }
+.etat-apercu { display: flex; align-items: center; justify-content: center; text-align: center; font-size: 13px; color: #4C4C4C; min-height: 28px; }
+.etat-apercu.en-cours { color: #001E63; font-size: 19px; font-weight: 600; }
+.etat-apercu.erreur { color: #B00020; }
+.cadre-apercu { flex: 1; position: relative; }
+.cadre-apercu iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: none; background: white; box-shadow: 0 2px 10px rgba(0,0,0,.12); }
+/* Dessine le texte d'accueil, affiche tant qu'aucun territoire n'est choisi */
+.cadre-apercu .vide { max-width: 680px; margin: 24px auto 0; padding: 24px 30px; background: white; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,.08); font-size: 15px; line-height: 1.55; color: #1a1a1a; }
+.cadre-apercu .vide p { margin: 0 0 12px; }
+.cadre-apercu .vide a { color: #174695; }
+.cadre-apercu .vide .demarrer { margin: 18px 0 0; padding-top: 14px; border-top: 1px solid #E1E5EC; font-weight: 600; color: #001E63; }
+/* Ecrit le resultat du bouton en petit, sous le bouton */
+.telechargement { font-size: 12.5px; color: #4C4C4C; }
+/* Met le libelle des choix au-dessus de leur case, sur toute la largeur du bloc */
+.bloc form { display: flex !important; flex-direction: column; align-items: stretch !important; gap: 4px; width: 100% !important; margin: 6px 0 10px; --label-width: auto; --input-width: 100%; }
+.bloc form > label { width: auto !important; font-size: 12.5px; font-weight: 600; color: #4C4C4C; padding: 0 !important; }
+.bloc select { width: 100%; height: 38px; border: 1px solid #C5CAD3; border-radius: 6px; padding: 0 10px; background: white; font-size: 14px; }
+.bloc select optgroup { font-style: normal; }
+/* Dessine les cases a cocher en interrupteurs, libelle a droite ; laisse un libelle
+   long passer a la ligne au lieu d'etre coupe */
+.bloc form.interrupteur { flex-direction: row-reverse !important; justify-content: flex-end; align-items: center !important; gap: 10px; }
+.bloc form.interrupteur label { font-weight: 400; font-size: 14px; color: #1a1a1a; flex: 1 1 auto; min-width: 0; white-space: normal !important; overflow: visible !important; }
+.bloc form.interrupteur input[type=checkbox] { appearance: none; width: 36px; height: 20px; border-radius: 10px; background: #C5CAD3; position: relative; cursor: pointer; margin: 0; flex: none; }
+.bloc form.interrupteur input[type=checkbox]::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: white; transition: left .15s; }
+.bloc form.interrupteur input[type=checkbox]:checked { background: #001E63; }
+.bloc form.interrupteur input[type=checkbox]:checked::after { left: 18px; }
+.aide { font-size: 12px; color: #6b7280; margin-top: -4px; }
+/* Dessine le curseur de l'opacite : libelle a gauche et valeur a droite, curseur dessous */
+.curseur { margin: 6px 0 10px; }
+.curseur .haut { display: flex; justify-content: space-between; font-size: 12.5px; font-weight: 600; color: #4C4C4C; margin-bottom: 4px; }
+.curseur .haut .valeur { font-weight: 400; color: #1a1a1a; }
+.curseur input[type=range] { width: 100%; accent-color: #001E63; margin: 0; }
+/* Dessine la recherche du territoire, sa liste et l'etiquette du territoire choisi */
+.recherche { margin: 6px 0 10px; position: relative; }
+.recherche .libelle { display: block; font-size: 12.5px; font-weight: 600; color: #4C4C4C; margin-bottom: 4px; }
+.recherche input { box-sizing: border-box; width: 100%; height: 38px; border: 1px solid #C5CAD3; border-radius: 6px; padding: 0 12px; font-size: 14px; }
+.recherche input:focus { outline: none; border: 2px solid #001E63; box-shadow: 0 0 0 3px rgba(0,30,99,.15); }
+.recherche .propositions { position: fixed; z-index: 1000; background: white; border: 1px solid #C5CAD3; border-radius: 6px; box-shadow: 0 6px 18px rgba(0,0,0,.12); overflow: hidden; }
+.recherche .proposition { padding: 7px 12px; cursor: pointer; }
+.recherche .proposition.active { background: #EAF0FA; }
+.recherche .ligne-nom { display: flex; font-size: 13.5px; }
+.recherche .code { margin-left: auto; padding-left: 8px; color: #6b7280; font-size: 12.5px; }
+.recherche .detail { font-size: 11.5px; color: #6b7280; }
+.recherche .ligne-detail { display: flex; }
+.recherche .type { margin-left: auto; padding-left: 8px; font-size: 11.5px; color: #6b7280; white-space: nowrap; }
+.recherche .autres { padding: 6px 12px; font-size: 12px; color: #6b7280; border-top: 1px solid #EEF0F4; }
+.recherche .etiquette { display: flex; align-items: center; gap: 10px; border: 1px solid #C5CAD3; border-radius: 6px; padding: 8px 12px; background: white; }
+.recherche .etiquette .nom { font-weight: 700; font-size: 15px; }
+.recherche .etiquette button { margin-left: auto; border: none; background: none; color: #6b7280; font-size: 15px; cursor: pointer; }
+/* Dessine le choix du format en boutons cote a cote */
+.segments { display: flex; border: 1px solid #C5CAD3; border-radius: 6px; overflow: hidden; margin-top: 6px; }
+.segments .segment { flex: 1; text-align: center; border-right: 1px solid #C5CAD3; background: white; color: #1a1a1a; padding: 7px 0; font-size: 13.5px; cursor: pointer; user-select: none; }
+.segments .segment:last-child { border-right: none; }
+.segments .segment.choisi { background: #001E63; color: white; font-weight: 600; }
+/* Dessine le bouton de la bande */
+.bande button.btn, .bande form button { width: 100%; height: 42px; border-radius: 6px; background: #001E63; color: white; font-weight: 600; border: none; font-size: 14.5px; }
+</style>
+<div class="entete-portrait column-screen"><span class="marque">insee</span><span class="titre">Générateur de portrait de territoire imprimable</span><span class="liens"><a href="https://github.com/InseeFrLab/portrait-territoire-pdf/issues" target="_blank" rel="noopener">Signaler un problème</a><a class="lien-github" href="https://github.com/InseeFrLab/portrait-territoire-pdf" target="_blank" rel="noopener" title="Code source sur GitHub" aria-label="Code source sur GitHub">GitHub</a></span></div>
+```
+
+:::: {.page-portrait .column-screen}
+::: {.bande}
+
+::: {.content-hidden when-format="html"}
+## Choix du territoire
+:::
+
+::: {.bloc}
+Territoire
+
+```{ojs}
+//| label: choix-territoire
+// Propose de chercher le territoire par son nom ou son code, tous types confondus ;
+// les types de territoire, leur nom et leur ordre viennent du bloc R
+liste_niveaux = transpose(niveaux)
+liste_territoires = transpose(territoires)
+viewof territoire = creer_recherche(liste_territoires, {niveaux: liste_niveaux})
+```
+
+:::
+
+::: {.content-hidden when-format="html"}
+## Choix de la carte
+:::
+
+::: {.bloc}
+Carte
+
+```{ojs}
+//| label: choix-carte
+// Propose de cadrer la carte sur l'intercommunalite ; decochee par defaut. Creee une
+// seule fois, pour garder le choix d'un territoire a l'autre ; sans effet hors des
+// communes et des arrondissements municipaux
+viewof carte_epci = en_interrupteur(Inputs.toggle({label: "Zoom sur l’intercommunalité plutôt que la commune", value: false}))
+
+// Montre la case de l'intercommunalite pour une commune ou un arrondissement municipal
+// qui en a une, avec le nom et le nombre de communes de son intercommunalite ; ecrit
+// "Pas d'intercommunalite" pour une commune qui n'en a pas (EPCI vide : code
+// ZZZZZZZZZ de la table d'appartenance, ecarte par le bloc R)
+info_epci = {
+  const communal = ["COM", "ARM"].includes(territoire?.GEO_OBJECT);
+  const avec_epci = communal && Boolean(territoire.EPCI);
+  if (avec_epci) {
+    (viewof carte_epci).style.removeProperty("display");
+  } else {
+    (viewof carte_epci).style.setProperty("display", "none", "important");
+  }
+  if (avec_epci) {
+    return html`<div class="aide">${noms_territoires.get(`EPCI-${territoire.EPCI}`) ?? territoire.EPCI} · ${separer_milliers(communes_par_epci.get(territoire.EPCI) ?? 0)} communes</div>`;
+  }
+  return communal ? html`<div class="aide">Pas d’intercommunalité</div>` : html`<span></span>`;
+}
+
+// Propose les indicateurs carroyes de Cartofine, ranges par source sous le titre de
+// groupe de Cartofine, dans l'ordre de ses sources ; la population par defaut
+indicateurs_carte = cartofine instanceof Error ? [] : Object.values(cartofine.SOURCES)
+  .filter(source => source.id.endsWith("_CARREAUX"))
+  .map(source => [
+    source.label,
+    Object.entries(cartofine.INDICATORS_CONF)
+      .filter(([, conf]) => conf.source.id === source.id)
+      .map(([cle, conf]) => [typographier(conf.libelle), cle])
+  ])
+  .filter(([, indicateurs]) => indicateurs.length > 0)
+viewof indicateur_carte = creer_menu_groupes(indicateurs_carte, {label: "Indicateur", value: "population"})
+
+// Propose les fonds de carte prevus par la page, sous leur nom dans Cartofine ; par
+// defaut, celui de Cartofine (Plan gris de l'IGN)
+fonds_proposes = cartofine instanceof Error ? new Map() : new Map(
+  Object.keys(fonds_carte).map(cle => [cartofine.BACKGROUND_LIST[cle]?.title ?? cle, cle])
+)
+viewof fond_carte = Inputs.select(fonds_proposes, {
+  label: "Fond",
+  value: cartofine instanceof Error ? undefined : cartofine.DEFAULT_BACKGROUND
+})
+
+// Propose l'opacite des carreaux, de 0 a 100 % par pas de 5 % ; par defaut, celle de
+// Cartofine
+viewof opacite_carte = creer_curseur({
+  label: "Opacité des carreaux",
+  min: 0, max: 1, step: 0.05,
+  value: cartofine instanceof Error ? 1 : cartofine.DEFAULT_FILL_OPACITY,
+  format: x => `${Math.round(x * 100)}\u00a0%`
+})
+
+// Propose de lisser les carreaux de la carte, en donnant le rayon ; decochee par defaut
+viewof lissage_carte = en_interrupteur(Inputs.toggle({
+  label: `Lissage des carreaux (rayon ${rayon_lissage_carreaux}\u00a0carreaux)`,
+  value: false
+}))
+```
+
+:::
+
+::: {.content-hidden when-format="html"}
+## Choix du format
+:::
+
+::: {.bloc}
+Format
+
+```{ojs}
+//| label: choix-format
+// Propose les formats d'un clic, A4 par defaut
+viewof format_portrait = creer_segments(["A4", "A3", "A2", "A1", "A0"], "A4")
+```
+
+:::
+
+::: {.content-hidden when-format="html"}
+## Bouton de génération
+:::
+
+```{ojs}
+//| label: bouton-pdf
+// Rassemble les choix de l'utilisateur, sauf le format : territoire, indicateur, fond,
+// carte de l'intercommunalite, opacite et lissage. Le bouton y ajoute le format choisi,
+// l'apercu le format A4
+choix_courants = ({
+  choix: territoire, indicateur: indicateur_carte, fond: fond_carte, epci: carte_epci,
+  opacite: opacite_carte, lissage: lissage_carte
+})
+
+// Retient les choix et le format au moment du clic ; un nouveau choix remet le bouton a
+// zero, sans relancer la generation
+viewof demande = Inputs.button("Générer le PDF", {
+  value: null,
+  reduce: () => ({...choix_courants, format: format_portrait})
+})
+```
+
+::: {.telechargement}
+
+::: {.content-hidden when-format="html"}
+## Génération du PDF
+:::
+
+```{ojs}
+//| label: generation-pdf
+// Fabrique le PDF au format choisi au clic, puis propose le fichier ; si la carte n'a
+// pas pu etre dessinee pour une raison passagere, invite a reessayer
+pdf_genere = {
+  if (demande === null) {
+    yield html`<span></span>`;
+    return;
+  }
+  const {choix, format} = demande;
+  if (choix === null) {
+    yield html`<p>Choisissez d’abord un territoire.</p>`;
+    return;
+  }
+  yield html`<p>Fabrication du PDF ${format}…</p>`;
+  try {
+    const resultat = await fabriquer_pdf(demande);
+    const lien = URL.createObjectURL(new Blob([resultat.pdf], {type: "application/pdf"}));
+    const telecharger = html`<a href=${lien} download=${resultat.nom}>télécharger ${resultat.nom}</a>`;
+    // Dit pourquoi la carte manque, sauf pour un type de territoire sans carte : invite
+    // a reessayer apres un echec passager, donne la cause probable d'un territoire sans
+    // contour ; propose quand meme le PDF sans la carte
+    const {ok, raison} = resultat.carte;
+    if (ok || raison === "type-sans-carte") {
+      yield html`<p>PDF prêt pour ${choix.GEO_LABEL} (${choix.GEO})&nbsp;: ${telecharger}</p>`;
+    } else {
+      const cause = raison === "sans-contour"
+        ? html`<p>La carte n’a pas pu être dessinée&nbsp;: le contour de ce territoire est introuvable à l’IGN
+          (territoire peut-être modifié récemment&nbsp;: fusion, scission ou changement de code).</p>`
+        : html`<p>La carte n’a pas pu être dessinée (service momentanément indisponible).
+          Cliquez à nouveau sur «&nbsp;Générer le PDF&nbsp;» pour réessayer.</p>`;
+      yield html`${cause}<p>PDF sans la carte pour ${choix.GEO_LABEL} (${choix.GEO})&nbsp;: ${telecharger}</p>`;
+    }
+  } catch (erreur) {
+    console.error(erreur);
+    yield html`<p style="color: #B00020">Échec&nbsp;: ${erreur.message}</p>`;
+  }
+}
+```
+
+:::
+
+:::
+
+::: {.apercu}
+
+::: {.content-hidden when-format="html"}
+## Aperçu
+:::
+
+```{ojs}
+//| label: apercu-page
+// Fixe le temps d'attente apres le dernier changement avant de refaire l'apercu
+delai_apercu_ms = 1000
+
+// Cree une seule fois la zone de l'apercu : la ligne d'etat, le cadre du PDF et le
+// texte d'accueil. Garde aussi le numero de la derniere demande, pour ignorer un
+// apercu perime
+zone_apercu = {
+  const zone = document.createElement("div");
+  zone.className = "zone-apercu";
+  const etat = document.createElement("div");
+  etat.className = "etat-apercu";
+  const cadre = document.createElement("div");
+  cadre.className = "cadre-apercu";
+  const vide = html`<div class="vide">
+    <p>Cet outil permet de produire en PDF un portrait du territoire de son choix (une commune, une
+    intercommunalité, un département, etc.), en vue d’une impression format A4 à A0.</p>
+    <p>Un portrait tient sur une ou deux pages en fonction de la taille du territoire choisi&nbsp;: chiffres
+    clés, graphiques et carte.</p>
+    <p>La génération du PDF se fait en quelques secondes, à la volée dans le navigateur, à partir des
+    données diffusées par l’Insee sur le
+    <a href="https://catalogue-donnees.insee.fr/" target="_blank" rel="noopener">catalogue de données Melodi</a>
+    et des cartes de
+    <a href="https://www.insee.fr/fr/outil-interactif/7737357/map.html" target="_blank" rel="noopener">l’outil interactif de cartographie infracommunale</a>.</p>
+    <p>Le projet repose sur Quarto, Observable et Typst. Le code du projet est accessible
+    <a href="https://github.com/InseeFrLab/portrait-territoire-pdf" target="_blank" rel="noopener">librement sur GitHub</a> et probablement
+    encore perfectible, vos retours sont les bienvenus via les
+    <a href="https://github.com/InseeFrLab/portrait-territoire-pdf/issues" target="_blank" rel="noopener"><i>issues</i></a>.</p>
+    <p class="demarrer">&#x2B05;&#xFE0F; Pour démarrer, sélectionner un territoire dans le volet de gauche</p>
+  </div>`;
+  cadre.append(vide);
+  zone.append(etat, cadre);
+  return Object.assign(zone, {etat, cadre, vide, numero: 0, lien: null});
+}
+
+// Attend que les choix ne bougent plus pendant le delai : chaque changement relance
+// cette cellule, et l'attente en cours est alors abandonnee
+choix_apercu = {
+  const choix = {...choix_courants, format: "A4"};
+  await new Promise(resolve => {
+    const minuteur = setTimeout(resolve, delai_apercu_ms);
+    invalidation.then(() => clearTimeout(minuteur));
+  });
+  return choix;
+}
+```
+
+:::
+
+::::
+
+::: {.content-hidden when-format="html"}
+## Mise à jour de l’aperçu
+:::
+
+```{ojs}
+//| label: mise-a-jour-apercu
+//| output: false
+// Refait l'apercu, toujours en A4, quand les choix ne bougent plus ; l'apercu
+// precedent reste affiche pendant le calcul, et un apercu perime (choix changes
+// entre-temps) est ignore
+mise_a_jour_apercu = {
+  const zone = zone_apercu;
+  const numero = ++zone.numero;
+  const ecrire_etat = (texte, classe = "") => {
+    zone.etat.textContent = texte;
+    zone.etat.className = `etat-apercu ${classe}`;
+  };
+  // Revient a l'etat de depart quand aucun territoire n'est choisi (croix de la
+  // recherche) : retire l'apercu et remet le message de depart
+  if (choix_apercu.choix === null) {
+    ecrire_etat("");
+    zone.cadre.replaceChildren(zone.vide);
+    if (zone.lien) URL.revokeObjectURL(zone.lien);
+    zone.lien = null;
+    return;
+  }
+  const nom = `${choix_apercu.choix.GEO_LABEL} (${choix_apercu.choix.GEO})`;
+  ecrire_etat(`Mise à jour de l’aperçu pour ${nom}…`, "en-cours");
+  try {
+    const resultat = await fabriquer_pdf(choix_apercu);
+    if (numero !== zone.numero) return;
+    const lien = URL.createObjectURL(new Blob([resultat.pdf], {type: "application/pdf"}));
+    // Charge le nouveau PDF sous l'ancien, puis l'affiche une fois pret
+    const cadre_pdf = document.createElement("iframe");
+    cadre_pdf.title = "Aperçu du portrait";
+    cadre_pdf.style.visibility = "hidden";
+    cadre_pdf.addEventListener("load", () => {
+      if (numero !== zone.numero) {
+        cadre_pdf.remove();
+        URL.revokeObjectURL(lien);
+        return;
+      }
+      zone.cadre.querySelectorAll(":scope > :not(:last-child)").forEach(e => e.remove());
+      cadre_pdf.style.visibility = "visible";
+      if (zone.lien) URL.revokeObjectURL(zone.lien);
+      zone.lien = lien;
+      // Dit pourquoi la carte manque, avec le texte du bloc qui la remplace dans le PDF
+      const remarques = {
+        "type-sans-carte": " (pas de carte pour ce type de territoire)",
+        "sans-contour": " (pas de contour pour ce territoire)"
+      };
+      const remarque = resultat.carte.ok ? "" : remarques[resultat.carte.raison] ?? " (carte non disponible)";
+      ecrire_etat(`Aperçu A4 de ${nom}${remarque}`);
+    }, {once: true});
+    cadre_pdf.src = lien;
+    zone.cadre.append(cadre_pdf);
+  } catch (erreur) {
+    if (numero !== zone.numero) return;
+    console.error(erreur);
+    ecrire_etat(`Échec de l’aperçu\u00a0: ${erreur.message}`, "erreur");
+  }
+}
+```
+
+::: {.content-hidden when-format="html"}
+## Logo du bandeau
+:::
+
+```{ojs}
+//| label: logo-bandeau
+//| output: false
+// Remplace le mot insee du bandeau par le logo de l'Insee, lu dans img/ ; garde le
+// mot si le logo manque
+logo_bandeau = {
+  const logo = fichiers_images["img/insee_logo_couleurs_RVB.svg"];
+  const place = document.querySelector(".entete-portrait .marque");
+  if (!logo || !place) return;
+  const image = document.createElement("img");
+  image.alt = "Insee";
+  image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(logo)}`;
+  place.replaceChildren(image);
+  place.classList.add("avec-logo");
+}
+
+// Remplace le mot GitHub du bandeau par le logo de GitHub, lu dans img/ ; le dessine
+// dans la page, et non en image, pour qu'il prenne la couleur blanche des liens du
+// bandeau. Garde le mot si le logo manque
+logo_github = {
+  const logo = fichiers_images["img/mark-github-16.svg"];
+  const lien = document.querySelector(".entete-portrait .lien-github");
+  if (!logo || !lien) return;
+  const dessin = new DOMParser().parseFromString(logo, "image/svg+xml").querySelector("svg");
+  if (!dessin) return;
+  dessin.setAttribute("width", "22");
+  dessin.setAttribute("height", "22");
+  dessin.setAttribute("fill", "currentColor");
+  dessin.setAttribute("aria-hidden", "true");
+  lien.replaceChildren(document.importNode(dessin, true));
+}
+```
+
+::: {.content-hidden when-format="html"}
+## Fabrication du PDF
+:::
+
+```{ojs}
+//| label: fabrication-pdf
+// Fait passer les compilations Typst l'une apres l'autre, pour que l'apercu et le
+// telechargement ne se melangent pas dans le meme compilateur
+compiler_pdf = {
+  let file = Promise.resolve();
+  return options => {
+    const resultat = file.then(() => typst.pdf(options));
+    file = resultat.catch(() => null);
+    return resultat;
+  };
+}
+
+// Range les pictogrammes et images de img/ sous leur chemin dans le projet
+// ("img/ecole.svg"), une seule fois : Typst les recoit avec chaque PDF, le bandeau y
+// prend le logo
+fichiers_images = Object.fromEntries(transpose(images).map(d => [d.chemin, d.contenu]))
+
+// Fabrique le PDF pour un jeu de choix : lit les DS et dessine la carte en meme temps,
+// prepare les valeurs et les graphiques, puis compile. Renvoie le PDF, son nom et la
+// carte (etat et raison d'un echec). Une carte en echec ne bloque pas le PDF : le bloc
+// d'attente prend sa place
+fabriquer_pdf = async ({choix, indicateur, fond, opacite, epci, lissage, format}) => {
+  const zones = lister_zones(choix);
+  // Lance la carte sans l'attendre : elle se dessine pendant la lecture des DS
+  const carte_en_cours = dessiner_carte(choix, indicateur, format, lissage, fond, epci, opacite);
+  const dossier = await lire_dossier(zones);
+  const carte = await carte_en_cours;
+
+  const {valeurs, graphiques} = preparer_portrait(choix, zones, dossier, format);
+  Object.assign(valeurs, carte.valeurs);
+  if (carte.svg) graphiques["tmp/carte.svg"] = carte.svg;
+
+  // Transmet a Typst les valeurs en JSON, puis les pictogrammes et les graphiques
+  // sous leur chemin dans le projet
+  const pdf = await compiler_pdf({
+    mainContent: en_texte(code_typst),
+    inputs: {valeurs: JSON.stringify(valeurs), ...fichiers_images, ...graphiques}
+  });
+  if (!pdf) throw new Error("Typst n’a renvoyé aucun PDF");
+
+  // Nomme le PDF : niveau, code et nom du territoire, puis les options qui changent la
+  // carte (EPCI pour la carte de l'intercommunalite, lisses pour le lissage), puis le
+  // format
+  const options_nom = [epci && choix.EPCI ? "EPCI" : null, lissage ? "lisses" : null].filter(o => o);
+  const nom = ["portrait", choix.GEO_OBJECT, choix.GEO, nommer_fichier(choix.GEO_LABEL), ...options_nom, format]
+    .join("_") + ".pdf";
+  return {pdf, nom, carte};
+}
+```
+
+::: {.content-hidden when-format="html"}
+## Typst et QR codes
+:::
+
+```{ojs}
+//| label: typst
+// Charge typst.ts, qui fait tourner le compilateur Typst dans le navigateur ;
+// version fixee pour un rendu stable
+version_typst = "0.7.0"
+typst = {
+  const depot = `${cdn}/@myriaddreamin`;
+  const module = await import(`${depot}/typst.ts@${version_typst}/dist/esm/contrib/all-in-one-lite.bundle.js`);
+  const $typst = module.$typst ?? window.$typst;
+  const TypstSnippet = module.TypstSnippet ?? window.TypstSnippet;
+
+  // Indique ou trouver les modules WebAssembly du compilateur et du rendu
+  $typst.setCompilerInitOptions({
+    getModule: () => `${depot}/typst-ts-web-compiler@${version_typst}/pkg/typst_ts_web_compiler_bg.wasm`
+  });
+  $typst.setRendererInitOptions({
+    getModule: () => `${depot}/typst-ts-renderer@${version_typst}/pkg/typst_ts_renderer_bg.wasm`
+  });
+
+  // Donne au compilateur les seules polices du projet, decodees du base64
+  const octets = texte => Uint8Array.from(atob(texte), c => c.charCodeAt(0));
+  $typst.use(
+    TypstSnippet.disableDefaultFontAssets(),
+    TypstSnippet.preloadFonts([].concat(polices).map(octets))
+  );
+  return $typst;
+}
+
+// Charge la bibliotheque qui calcule les QR codes ; version fixee, comme typst.ts
+version_qrcode = "1.4.4"
+qrcode = {
+  const module = await import(`${cdn}/qrcode-generator@${version_qrcode}/+esm`);
+  return module.default ?? module;
+}
+```
+
+::: {.content-hidden when-format="html"}
+## Outils
+:::
+
+```{ojs}
+//| label: outils
+// Donne l'adresse de jsdelivr, qui fournit les bibliotheques JavaScript de la page
+cdn = "https://cdn.jsdelivr.net/npm"
+
+// Ramene a un texte simple une valeur transmise par R, au cas ou elle arrive
+// dans un tableau
+en_texte = x => [].concat(x)[0]
+
+// Remplace les apostrophes droites par des apostrophes typographiques
+typographier = texte => String(texte).replaceAll("'", "’")
+
+// Abrege la forme juridique placee en debut de libelle d'EPCI (CC, CA, CU)
+abreger_epci = libelle => libelle
+  .replace(/^Communauté de communes /, "CC ")
+  .replace(/^Communauté d['’]agglomération /, "CA ")
+  .replace(/^Communauté urbaine /, "CU ")
+
+// Ecrit un nombre entier avec une espace insecable entre les milliers
+separer_milliers = n => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, "\u00a0")
+
+// Ecrit un nombre avec une decimale et la virgule decimale
+une_decimale = x => x.toFixed(1).replace(".", ",")
+
+// Repartit un total entier (100 points, 10 silhouettes) entre des parts : arrondit
+// d'abord par defaut, puis donne les unites qui manquent aux parts dont la partie
+// decimale est la plus grande (a egalite, la premiere)
+repartir = (bruts, total) => {
+  const entiers = bruts.map(Math.floor);
+  const manquants = total - entiers.reduce((a, b) => a + b, 0);
+  bruts
+    .map((b, i) => ({i, reste: b - entiers[i]}))
+    .sort((a, b) => b.reste - a.reste || a.i - b.i)
+    .slice(0, manquants)
+    .forEach(({i}) => entiers[i] += 1);
+  return entiers;
+}
+
+// Garde le millesime le plus recent de lignes
+millesime_max = lignes => lignes.reduce((m, d) => d.TIME_PERIOD > m ? d.TIME_PERIOD : m, "")
+
+// Garde les lignes du millesime le plus recent
+garder_recent = lignes => {
+  const millesime = millesime_max(lignes);
+  return lignes.filter(d => d.TIME_PERIOD === millesime);
+}
+
+// Accorde un mot au nombre qu'il suit : singulier pour 0 et 1, pluriel au-dela
+accorder = (n, singulier, pluriel) => n < 2 ? singulier : pluriel
+
+// Dessine en SVG le QR code d'une adresse : correction d'erreur de niveau M, modules
+// noirs dans un seul trace
+dessiner_qr = url => {
+  const qr = qrcode(0, "M");
+  qr.addData(url);
+  qr.make();
+  const n = qr.getModuleCount();
+  let trace = "";
+  for (let ligne = 0; ligne < n; ligne++) {
+    for (let colonne = 0; colonne < n; colonne++) {
+      if (qr.isDark(ligne, colonne)) trace += `M${colonne} ${ligne}h1v1h-1z`;
+    }
+  }
+  return `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 ${n} ${n}'><path fill='#000000' d='${trace}'/></svg>`;
+}
+
+// Ecrit un libelle pour un nom de fichier : sans accents, les ligatures developpees,
+// tout autre signe que lettre, chiffre ou tiret remplace par un tiret, sans tirets
+// en double ni aux extremites
+nommer_fichier = libelle => String(libelle)
+  .replace(/œ/g, "oe").replace(/Œ/g, "Oe").replace(/æ/g, "ae").replace(/Æ/g, "Ae")
+  .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+  .replace(/[^A-Za-z0-9-]+/g, "-")
+  .replace(/-{2,}/g, "-")
+  .replace(/^-|-$/g, "")
+
+// Transforme un graphique Observable Plot en texte SVG, pour Typst
+en_svg = graphique => new XMLSerializer().serializeToString(graphique)
+```
+
+::: {.content-hidden when-format="html"}
+## Composants de la page
+:::
+
+```{ojs}
+//| label: composants-page
+// Fixe le nombre de propositions affichees sous la recherche du territoire
+nb_propositions_max = 8
+
+// Donne le libelle de chaque territoire sous sa cle "niveau-code", et le nombre de
+// communes de chaque EPCI
+noms_territoires = new Map(liste_territoires.map(d => [`${d.GEO_OBJECT}-${d.GEO}`, d.GEO_LABEL]))
+communes_par_epci = d3.rollup(liste_territoires.filter(d => d.GEO_OBJECT === "COM" && d.EPCI), v => v.length, d => d.EPCI)
+
+// Simplifie un texte lettre par lettre pour la recherche : sans accents, en
+// minuscules, tout autre signe que lettre ou chiffre remplace par une espace ; garde
+// la longueur du texte, pour retrouver dans le libelle la partie tapee
+normaliser_lettres = texte => Array.from(String(texte), c => {
+  const simple = c.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  return simple.length === 1 && /[a-z0-9]/.test(simple) ? simple : " ";
+}).join("")
+
+// Prepare le texte tape : simplifie comme les libelles, espaces en double retirees,
+// "st" et "ste" lus comme "saint" et "sainte"
+normaliser_saisie = saisie => normaliser_lettres(saisie).trim().split(/ +/)
+  .map(mot => ({st: "saint", ste: "sainte"})[mot] ?? mot)
+  .join(" ")
+
+// Ajoute a une case a cocher de Observable Inputs la classe qui la dessine en
+// interrupteur
+en_interrupteur = entree => {
+  entree.classList.add("interrupteur");
+  return entree;
+}
+
+// Cree la recherche d'un territoire, tous types confondus : une case ou l'on tape un
+// nom ou un code, la liste des territoires qui correspondent (des le premier
+// caractere ; le code exact, puis le nom exact, puis les noms qui commencent par le
+// texte tape d'abord ; a egalite, dans l'ordre des types de niveaux), avec le type
+// sous le code, puis l'etiquette du territoire choisi, avec une croix pour en
+// chercher un autre. Choix a la souris, ou avec les fleches et Entree. Sa valeur est
+// la ligne du territoire choisi, null sinon
+creer_recherche = (lignes, {niveaux}) => {
+  const creer = (balise, classe, texte) => {
+    const element = document.createElement(balise);
+    if (classe) element.className = classe;
+    if (texte !== undefined) element.textContent = texte;
+    return element;
+  };
+  const index = lignes.map(ligne => ({ligne, nom: normaliser_lettres(ligne.GEO_LABEL), code: ligne.GEO.toLowerCase()}));
+  // Donne le nom de chaque type et sa place dans l'ordre des types (niveaux : liste
+  // de {GEO_OBJECT, NOM}, dans l'ordre de la recherche)
+  const noms_types = new Map(niveaux.map(n => [n.GEO_OBJECT, n.NOM]));
+  const ordre_types = new Map(niveaux.map((n, i) => [n.GEO_OBJECT, i]));
+  const nom_type = ligne => noms_types.get(ligne.GEO_OBJECT) ?? ligne.GEO_OBJECT;
+  const ordre_type = ligne => ordre_types.get(ligne.GEO_OBJECT) ?? niveaux.length;
+  const racine = creer("div", "recherche");
+  racine.value = null;
+
+  // Ecrit le detail d'un territoire : son departement pour une commune ou un
+  // arrondissement municipal
+  const detail = ligne => ligne.DEP ? (noms_territoires.get(`DEP-${ligne.DEP}`) ?? "") : "";
+
+  // Previent la page que le territoire choisi a change
+  const signaler = () => racine.dispatchEvent(new Event("input", {bubbles: true}));
+
+  // Cherche les territoires qui correspondent au texte tape, les mieux places d'abord
+  const chercher = saisie => {
+    const texte = normaliser_saisie(saisie);
+    if (texte.length < 1) return [];
+    const code = texte.replace(/ /g, "");
+    return index.flatMap(entree => {
+      // Accepte aussi un code tape sans son zero de tete ("5" pour "05") ; le code
+      // exact passe en premier
+      const code_sans_zero = entree.code.replace(/^0+/, "");
+      if (entree.code === code || code_sans_zero === code) return [{...entree, rang: -1, debut: -1, longueur: 0}];
+      // Prefere le nom exact, puis le debut du nom, puis le debut d'un mot, puis le
+      // texte ailleurs ; un code qui commence par le texte tape vaut un debut de nom
+      const debut_mot = entree.nom.indexOf(" " + texte);
+      const debut = entree.nom.startsWith(texte) ? 0 : debut_mot >= 0 ? debut_mot + 1 : entree.nom.indexOf(texte);
+      if (debut < 0) {
+        const code_commence = entree.code.startsWith(code) || code_sans_zero.startsWith(code);
+        return code_commence ? [{...entree, rang: 1, debut: -1, longueur: 0}] : [];
+      }
+      const rang = entree.nom === texte ? 0 : debut === 0 ? 1 : entree.nom[debut - 1] === " " ? 2 : 3;
+      return [{...entree, rang, debut, longueur: texte.length}];
+    }).sort((a, b) => a.rang - b.rang
+      || ordre_type(a.ligne) - ordre_type(b.ligne)
+      || (a.debut < 0 && b.debut < 0 ? a.code.localeCompare(b.code) : 0)
+      || a.ligne.GEO_LABEL.localeCompare(b.ligne.GEO_LABEL, "fr"));
+  };
+
+  // Affiche l'etiquette du territoire choisi, avec la croix
+  const afficher_etiquette = ligne => {
+    racine.replaceChildren();
+    const etiquette = creer("div", "etiquette");
+    const textes = creer("div");
+    textes.append(creer("div", "nom", ligne.GEO_LABEL));
+    textes.append(creer("div", "detail", [nom_type(ligne), ligne.GEO, detail(ligne)].filter(t => t).join(" · ")));
+    const croix = creer("button", "", "✕");
+    croix.type = "button";
+    croix.title = "Chercher un autre territoire";
+    croix.addEventListener("click", () => {
+      racine.value = null;
+      afficher_case();
+      signaler();
+    });
+    etiquette.append(textes, croix);
+    racine.append(etiquette);
+  };
+
+  // Affiche la case de recherche et sa liste de propositions
+  const afficher_case = () => {
+    racine.replaceChildren();
+    racine.append(creer("label", "libelle", "Nom ou code"));
+    const saisie = creer("input");
+    saisie.type = "text";
+    saisie.placeholder = `Ex.\u00a0: Nantes, 44109, Loire-Atlantique…`;
+    const liste = creer("div", "propositions");
+    liste.hidden = true;
+    racine.append(saisie, liste);
+    let trouves = [];
+    let active = 0;
+
+    const choisir = entree => {
+      racine.value = entree.ligne;
+      afficher_etiquette(entree.ligne);
+      signaler();
+    };
+
+    // Place la liste juste sous la case ; la position est prise par rapport a la
+    // fenetre, pour que la liste ne soit pas coupee par les cadres de la page. Retire
+    // ses ecouteurs des que la case a disparu (territoire choisi)
+    const placer = () => {
+      if (!saisie.isConnected) {
+        window.removeEventListener("scroll", placer, true);
+        window.removeEventListener("resize", placer);
+        return;
+      }
+      const cadre = saisie.getBoundingClientRect();
+      liste.style.left = `${cadre.left}px`;
+      liste.style.top = `${cadre.bottom + 4}px`;
+      liste.style.width = `${cadre.width}px`;
+    };
+    window.addEventListener("scroll", placer, true);
+    window.addEventListener("resize", placer);
+
+    const dessiner = () => {
+      placer();
+      liste.replaceChildren();
+      liste.hidden = trouves.length === 0;
+      trouves.slice(0, nb_propositions_max).forEach((entree, i) => {
+        const ligne = entree.ligne;
+        const proposition = creer("div", i === active ? "proposition active" : "proposition");
+        const nom = creer("div", "ligne-nom");
+        const libelle = creer("span");
+        if (entree.debut >= 0) {
+          libelle.append(
+            ligne.GEO_LABEL.slice(0, entree.debut),
+            creer("b", "", ligne.GEO_LABEL.slice(entree.debut, entree.debut + entree.longueur)),
+            ligne.GEO_LABEL.slice(entree.debut + entree.longueur)
+          );
+        } else {
+          libelle.textContent = ligne.GEO_LABEL;
+        }
+        nom.append(libelle, creer("span", "code", ligne.GEO));
+        // Ecrit sous le nom le departement (communes et arrondissements municipaux),
+        // et sous le code le type du territoire
+        const sous_nom = creer("div", "ligne-detail");
+        sous_nom.append(creer("span", "detail", detail(ligne)), creer("span", "type", nom_type(ligne)));
+        proposition.append(nom, sous_nom);
+        // Choisit au moment ou le bouton s'enfonce, avant que la case perde la main
+        proposition.addEventListener("mousedown", evenement => {
+          evenement.preventDefault();
+          choisir(entree);
+        });
+        liste.append(proposition);
+      });
+      const reste = trouves.length - nb_propositions_max;
+      if (reste > 0) {
+        liste.append(creer("div", "autres", `… et ${separer_milliers(reste)} autres\u00a0: continuez à taper pour affiner`));
+      }
+    };
+
+    saisie.addEventListener("input", evenement => {
+      evenement.stopPropagation();
+      trouves = chercher(saisie.value);
+      active = 0;
+      dessiner();
+    });
+    saisie.addEventListener("keydown", evenement => {
+      const nb = Math.min(trouves.length, nb_propositions_max);
+      if (evenement.key === "ArrowDown" && nb > 0) {
+        active = (active + 1) % nb;
+        dessiner();
+        evenement.preventDefault();
+      } else if (evenement.key === "ArrowUp" && nb > 0) {
+        active = (active - 1 + nb) % nb;
+        dessiner();
+        evenement.preventDefault();
+      } else if (evenement.key === "Enter" && nb > 0) {
+        choisir(trouves[active]);
+        evenement.preventDefault();
+      } else if (evenement.key === "Escape") {
+        liste.hidden = true;
+      }
+    });
+    saisie.addEventListener("blur", () => { liste.hidden = true; });
+    saisie.addEventListener("focus", () => { if (trouves.length > 0) dessiner(); });
+  };
+
+  afficher_case();
+  return racine;
+}
+
+// Cree un menu deroulant dont les choix sont ranges en groupes, chacun sous son
+// titre ; groupes est une liste de [titre, [[libelle, valeur], ...]]. Reprend la forme
+// des menus de Observable Inputs (libelle au-dessus, menu dessous) ; sa valeur est
+// la valeur choisie
+creer_menu_groupes = (groupes, {label, value}) => {
+  const racine = document.createElement("form");
+  racine.addEventListener("submit", evenement => evenement.preventDefault());
+  const libelle = document.createElement("label");
+  libelle.textContent = label;
+  const menu = document.createElement("select");
+  groupes.forEach(([titre, choix]) => {
+    const groupe = document.createElement("optgroup");
+    groupe.label = titre;
+    choix.forEach(([texte, valeur]) => groupe.append(new Option(texte, valeur, false, valeur === value)));
+    menu.append(groupe);
+  });
+  racine.append(libelle, menu);
+  racine.value = menu.value;
+  menu.addEventListener("change", () => {
+    racine.value = menu.value;
+    racine.dispatchEvent(new Event("input", {bubbles: true}));
+  });
+  return racine;
+}
+
+// Cree un curseur : libelle a gauche, valeur ecrite a droite (mise en forme par
+// format), curseur dessous ; sa valeur est le nombre choisi
+creer_curseur = ({label, min, max, step, value, format}) => {
+  const racine = document.createElement("div");
+  racine.className = "curseur";
+  const haut = document.createElement("div");
+  haut.className = "haut";
+  const libelle = document.createElement("span");
+  libelle.textContent = label;
+  const valeur = document.createElement("span");
+  valeur.className = "valeur";
+  const curseur = document.createElement("input");
+  Object.assign(curseur, {type: "range", min, max, step, value});
+  haut.append(libelle, valeur);
+  racine.append(haut, curseur);
+  // Arrondit au pas du curseur, pour eviter les restes de calcul (0,35000000000000003)
+  const lire = () => Math.round(Number(curseur.value) / step) * step;
+  racine.value = Number(lire().toFixed(10));
+  valeur.textContent = format(racine.value);
+  // Ecrit la valeur pendant le glissement ; previent la page au lacher du curseur
+  curseur.addEventListener("input", evenement => {
+    evenement.stopPropagation();
+    valeur.textContent = format(lire());
+  });
+  curseur.addEventListener("change", () => {
+    racine.value = Number(lire().toFixed(10));
+    racine.dispatchEvent(new Event("input", {bubbles: true}));
+  });
+  return racine;
+}
+
+// Cree un choix d'un clic parmi quelques valeurs, en cases cote a cote (de simples
+// blocs plutot que des boutons, pour ne pas prendre le style des boutons de la page) ;
+// sa valeur est la valeur choisie
+creer_segments = (valeurs, valeur_defaut) => {
+  const racine = document.createElement("div");
+  racine.className = "segments";
+  racine.value = valeur_defaut;
+  const boutons = valeurs.map(valeur => {
+    const bouton = document.createElement("div");
+    bouton.className = "segment";
+    bouton.textContent = valeur;
+    bouton.addEventListener("click", () => {
+      racine.value = valeur;
+      boutons.forEach(b => b.classList.toggle("choisi", b === bouton));
+      racine.dispatchEvent(new Event("input", {bubbles: true}));
+    });
+    bouton.classList.toggle("choisi", valeur === valeur_defaut);
+    return bouton;
+  });
+  racine.append(...boutons);
+  return racine;
+}
+```
+
+::: {.content-hidden when-format="html"}
+## Lecture des données
+:::
+
+```{ojs}
+//| label: lecture-donnees
+// Liste les territoires dont le portrait lit les donnees : le territoire, sa zone
+// de comparaison (l'Ile-de-France pour
+// Paris et ses arrondissements, le departement pour les autres communes et
+// arrondissements, la France sinon) et la France metropolitaine
+lister_zones = choix => {
+  let comparaison = {GEO_OBJECT: "FRANCE", GEO: "F"};
+  if (["COM", "ARM"].includes(choix.GEO_OBJECT)) {
+    comparaison = choix.DEP === "75" ? {GEO_OBJECT: "REG", GEO: "11"} : {GEO_OBJECT: "DEP", GEO: choix.DEP};
+  }
+  return {
+    territoire: {GEO_OBJECT: choix.GEO_OBJECT, GEO: choix.GEO},
+    comparaison,
+    france_metro: {GEO_OBJECT: "FRANCE", GEO: "FM"}
+  };
+}
+
+// Lit un DS par l'API Melodi pour des territoires : un parametre GEO par territoire et, pour chaque dimension, un parametre par
+// modalite utilisee ; garde ensuite les territoires demandes et les combinaisons
+// exactes de la correspondance. Relance la requete jusqu'a 3 fois en cas d'echec,
+// sauf si la limite de l'API (20 demandes par seconde) est atteinte : reessayer
+// userait encore la limite
+lire_ds = async (lignes, zones) => {
+  const ds = lignes[0].DS;
+  const combinaisons = lignes.map(l => ({
+    ID_TAB: l.ID_TAB,
+    TAB_MEASURE: l.TAB_MEASURE,
+    filtres: Object.fromEntries(l.filtres.split("&").map(p => p.split("=")))
+  }));
+  const dimensions = [...new Set(combinaisons.flatMap(c => Object.keys(c.filtres)))];
+  const parametres = [
+    ...zones.map(z => `GEO=${z.GEO_OBJECT}-${z.GEO}`),
+    ...dimensions.flatMap(d => [...new Set(combinaisons.map(c => c.filtres[d]))].map(m => `${d}=${m}`)),
+    "maxResult=100000"
+  ];
+  const url = `https://api.insee.fr/melodi/data/${ds}?${parametres.join("&")}`;
+
+  let resultat = null;
+  for (let essai = 1; essai <= 3 && resultat === null; essai++) {
+    try {
+      const reponse = await fetch(url);
+      if (reponse.status === 429) {
+        throw Object.assign(
+          new Error("limite de l’API Melodi atteinte (20 demandes par seconde)\u00a0: réessayez dans quelques secondes"),
+          {limite: true}
+        );
+      }
+      if (!reponse.ok) throw new Error(`statut ${reponse.status}`);
+      resultat = await reponse.json();
+    } catch (erreur) {
+      if (erreur.limite) throw erreur;
+      if (essai === 3) throw new Error(`l’API Melodi n’a pas répondu pour ${ds} (${erreur.message})`);
+      await new Promise(r => setTimeout(r, 2000));
+    }
+  }
+
+  const cles = new Set(zones.map(z => `${z.GEO_OBJECT}-${z.GEO}`));
+  return (resultat.observations ?? []).flatMap(o => {
+    // Lit le niveau et le code dans GEO, ecrit "2026-COM-44109"
+    const [, geo_object, ...code] = String(o.dimensions.GEO).split("-");
+    const geo = code.join("-");
+    if (!cles.has(`${geo_object}-${geo}`)) return [];
+    const valeur = Object.values(o.measures)[0]?.value ?? null;
+    return combinaisons
+      .filter(c => Object.entries(c.filtres).every(([d, m]) => o.dimensions[d] === m))
+      .map(c => ({
+        GEO_OBJECT: geo_object,
+        GEO: geo,
+        ID_TAB: c.ID_TAB,
+        TAB_MEASURE: c.TAB_MEASURE,
+        TIME_PERIOD: String(o.dimensions.TIME_PERIOD).slice(0, 4),
+        OBS_VALUE: valeur
+      }));
+  });
+}
+
+// Garde en memoire les donnees deja lues, par liste de territoires, jusqu'au
+// rechargement de la page : les donnees d'un portrait ne dependent que du territoire,
+// pas de la carte ni du format
+donnees_lues = new Map()
+
+// Lit tous les DS de la correspondance pour les zones du portrait, en parallele, ou
+// reprend ceux deja lus pour ces zones. Garde la lecture en cours, pour qu'un apercu
+// et un PDF du meme territoire la partagent ; oublie une lecture en echec, pour
+// pouvoir reessayer
+lire_dossier = zones => {
+  const liste = [zones.territoire, zones.comparaison, zones.france_metro]
+    .filter((z, i, t) => t.findIndex(y => y.GEO_OBJECT === z.GEO_OBJECT && y.GEO === z.GEO) === i);
+  const cle = liste.map(z => `${z.GEO_OBJECT}-${z.GEO}`).join(" ");
+  if (!donnees_lues.has(cle)) {
+    const lignes = transpose(correspondance);
+    const par_ds = d3.groups(lignes, d => d.DS).map(([, l]) => l);
+    const lecture = Promise.all(par_ds.map(l => lire_ds(l, liste))).then(resultats => resultats.flat());
+    lecture.catch(() => donnees_lues.delete(cle));
+    donnees_lues.set(cle, lecture);
+  }
+  return donnees_lues.get(cle);
+}
+```
+
+::: {.content-hidden when-format="html"}
+## Graphiques
+:::
+
+```{ojs}
+//| label: graphiques
+// Dessine les quatre graphiques avec Observable Plot, aux dimensions des blocs du
+// PDF : Open Sans, texte de 20 pt, textes des axes en gris fonce (G7), quadrillage
+// gris clair (G3)
+style_graphique = ({fontFamily: "Open Sans", fontSize: "20px", background: "transparent", overflow: "visible"})
+
+// Fixe la largeur des graphiques : portrait.typ les pose sur la largeur du bloc
+// moins 2 x 27 pt, soit 1 009,7 pt sur l'A0 ; un pixel du graphique vaut donc un
+// point sur l'A0
+largeur_graphique = 1009.7
+
+// Definit les couleurs de la charte communes aux graphiques : gris G7 pour les
+// axes, gris G3 pour le quadrillage, bleu B7 et rouge R4 pour les barres et les
+// courbes
+gris_axes = "#4C4C4C"
+gris_grille = "#B2B2B2"
+bleu_charte = "#174695"
+rouge_charte = "#FB5A5A"
+
+// Fixe le trait du quadrillage, le meme pour tous les graphiques
+trait_grille = ({stroke: gris_grille, strokeOpacity: 1, strokeWidth: 1.07})
+
+// Dessine la pyramide des ages : barres du territoire de part et d'autre de la
+// colonne des ages, courbes de la zone de comparaison
+graphique_pyramide = ({donnees, part_max, pas, demi_colonne, avec_comparaison}) => {
+  const graduations = d3.range(0, part_max + 1e-9, pas);
+  const ticks = [...graduations.map(g => -(demi_colonne + g)).reverse(), ...graduations.map(g => demi_colonne + g)];
+  const etiquette = x => {
+    const valeur = Math.round(Math.abs(x) - demi_colonne);
+    return valeur === part_max ? `${valeur}\nen\u00a0%` : String(valeur);
+  };
+  // Colore les hommes en bleu et les femmes en vert de la charte : barres B4 et V6,
+  // courbes B9 et V9
+  const couleurs_barres = {M: "#248BFF", F: "#1C863D"};
+  const couleurs_lignes = {M: "#001E63", F: "#0C3217"};
+  const territoire = donnees.filter(d => d.zone === "territoire");
+  const comparaison = donnees.filter(d => d.zone === "comparaison").sort((a, b) => a.position - b.position);
+  return Plot.plot({
+    width: largeur_graphique, height: 806.4,
+    marginTop: 45, marginBottom: 60, marginLeft: 20, marginRight: 20,
+    style: style_graphique,
+    color: {type: "identity"},
+    // Laisse 5 % de la largeur de chaque cote, pour que les graduations extremes et
+    // "en %" ne soient pas coupes
+    x: {domain: [-1.1 * (part_max + demi_colonne), 1.1 * (part_max + demi_colonne)]},
+    y: {domain: [-0.6, 20.6], axis: null},
+    marks: [
+      Plot.gridX(ticks, {...trait_grille, strokeDasharray: "6,6"}),
+      Plot.rect(territoire, {
+        x1: "bord", x2: "bout", y1: d => d.position - 0.5, y2: d => d.position + 0.5,
+        fill: d => couleurs_barres[d.SEX]
+      }),
+      avec_comparaison ? Plot.line(comparaison, {
+        x: "bout", y: "position", z: "SEX", stroke: d => couleurs_lignes[d.SEX], strokeWidth: 3.84
+      }) : null,
+      Plot.text(d3.range(0, 21), {x: 0, y: d => d, text: d => String(d * 5), fill: "black"}),
+      Plot.axisX({ticks, tickFormat: etiquette, tickSize: 0, fill: gris_axes, label: null, lineHeight: 1}),
+      Plot.text(["Hommes"], {frameAnchor: "top-left", dy: -30, fontSize: 24, fill: "black"}),
+      Plot.text(["Âge"], {frameAnchor: "top", dy: -30, fontSize: 24, fill: "black"}),
+      Plot.text(["Femmes"], {frameAnchor: "top-right", dy: -30, fontSize: 24, fill: "black"})
+    ]
+  });
+}
+
+// Choisit des graduations entieres pour un axe de comptage, a partir de zero
+graduations_entieres = maximum => {
+  const graduations = d3.ticks(0, Math.max(maximum, 1), 5);
+  return graduations.filter(g => Math.abs(g - Math.round(g)) < 1e-6).map(Math.round);
+}
+
+// Fixe le nombre d'annees jusqu'auquel toutes les annees sont ecrites sous l'axe
+annees_toutes_max = 13
+
+// Choisit les annees ecrites sous l'axe : toutes jusqu'a annees_toutes_max, sinon la
+// derniere et une sur deux en remontant depuis elle ; la premiere n'est ecrite que si
+// elle tombe dans ce rythme
+annees_affichees = annees => {
+  if (annees.length <= annees_toutes_max) return annees;
+  const derniere = annees[annees.length - 1];
+  return annees.filter(a => (derniere - a) % 2 === 0);
+}
+
+// Dessine les naissances et les deces, en nombre, annee par annee ; la legende et
+// "en nombre" sont ecrits par Typst
+graphique_naissances = donnees => {
+  const annees = [...new Set(donnees.map(d => d.annee))].sort((a, b) => a - b);
+  // Laisse 5 % de l'etendue de chaque cote, pour que la premiere et la derniere
+  // annee soient ecrites en entier
+  const marge_annees = (annees[annees.length - 1] - annees[0]) * 0.05;
+  const maximum = d3.max(donnees, d => d.OBS_VALUE) ?? 1;
+  const graduations = graduations_entieres(maximum * 1.05);
+  const couleurs = {LVB: bleu_charte, DTH: rouge_charte};
+  return Plot.plot({
+    width: largeur_graphique, height: 478.5,
+    marginTop: 50, marginBottom: 35, marginLeft: 75, marginRight: 15,
+    style: style_graphique,
+    color: {type: "identity"},
+    x: {domain: [annees[0] - marge_annees, annees[annees.length - 1] + marge_annees]},
+    y: {domain: [0, Math.max(maximum * 1.05, d3.max(graduations))]},
+    marks: [
+      Plot.gridY(graduations, trait_grille),
+      Plot.gridX(annees, trait_grille),
+      Plot.line(donnees, {x: "annee", y: "OBS_VALUE", z: "TAB_MEASURE", stroke: d => couleurs[d.TAB_MEASURE], strokeWidth: 3.84}),
+      Plot.axisX({ticks: annees_affichees(annees), tickFormat: d => String(d), tickSize: 0, fill: gris_axes, label: null}),
+      Plot.axisY({ticks: graduations, tickFormat: separer_milliers, tickSize: 0, fill: gris_axes, label: null})
+    ]
+  });
+}
+
+// Dessine les groupes socioprofessionnels en barres horizontales, du plus
+// important, en haut, au plus faible ; les libelles portent leurs retours a la ligne
+graphique_pcs = donnees => {
+  const tries = [...donnees].sort((a, b) => b.part - a.part);
+  const maximum = d3.max(tries, d => d.part);
+  const graduations = d3.ticks(0, maximum, 5);
+  return Plot.plot({
+    width: largeur_graphique, height: 705.1,
+    marginTop: 10, marginBottom: 60, marginLeft: 340, marginRight: 20,
+    style: style_graphique,
+    x: {domain: [0, maximum * 1.05]},
+    y: {domain: tries.map(d => d.libelle), padding: 0.4},
+    marks: [
+      Plot.gridX(graduations, trait_grille),
+      Plot.barX(tries, {x: "part", y: "libelle", fill: bleu_charte}),
+      Plot.ruleX([0], {stroke: gris_axes, strokeWidth: 1.07}),
+      Plot.axisY({tickSize: 0, fill: gris_axes, label: null, lineHeight: 1}),
+      Plot.axisX({ticks: graduations, tickSize: 0, fill: gris_axes, label: null}),
+      Plot.text(["en %"], {frameAnchor: "bottom-right", dy: 45, textAnchor: "end", fill: gris_axes})
+    ]
+  });
+}
+
+// Dessine les emplois par secteur en barres horizontales : le territoire en bleu
+// au-dessus de la zone de comparaison en rouge ; la legende est ecrite par Typst, et
+// les libelles des secteurs portent leurs retours a la ligne
+graphique_emplois = ({donnees, secteurs}) => {
+  const maximum = d3.max(donnees, d => d.part);
+  const graduations = d3.ticks(0, maximum, 5);
+  const couleurs = {territoire: bleu_charte, comparaison: rouge_charte};
+  return Plot.plot({
+    width: largeur_graphique, height: 499,
+    marginTop: 45, marginBottom: 60, marginLeft: 340, marginRight: 20,
+    style: style_graphique,
+    color: {type: "identity"},
+    x: {domain: [0, maximum * 1.05]},
+    fy: {domain: secteurs, padding: 0.2},
+    y: {domain: ["territoire", "comparaison"], padding: 0.08, axis: null},
+    marks: [
+      Plot.gridX(graduations, trait_grille),
+      Plot.barX(donnees, {x: "part", y: "zone", fy: "secteur", fill: d => couleurs[d.zone]}),
+      Plot.ruleX([0], {stroke: gris_axes, strokeWidth: 1.07}),
+      Plot.axisFy({anchor: "left", tickSize: 0, fill: gris_axes, label: null, lineHeight: 1}),
+      Plot.axisX({ticks: graduations, tickSize: 0, fill: gris_axes, label: null, facetAnchor: "bottom"}),
+      Plot.text(["en %"], {frameAnchor: "bottom-right", dy: 45, textAnchor: "end", fill: gris_axes, facetAnchor: "bottom"})
+    ]
+  });
+}
+```
+
+::: {.content-hidden when-format="html"}
+## Carte – bibliothèques
+:::
+
+```{ojs}
+//| label: carte-bibliotheques
+// Charge MapLibre, qui dessine la carte, et pmtiles, qui lit les fichiers de
+// carreaux, aux versions de Cartofine ; en cas d'echec, garde l'erreur
+// au lieu de l'envoyer, pour que le PDF se fasse quand meme, sans la carte.
+// MapLibre passe par require(), le chargeur de la page : une balise <script>
+// entrerait en conflit avec lui. pmtiles passe par import(), comme qrcode
+version_maplibre = "5.24.0"
+version_pmtiles = "4.4.1"
+
+bibliotheque_carte = {
+  try {
+    const style = document.createElement("link");
+    style.rel = "stylesheet";
+    style.href = `${cdn}/maplibre-gl@${version_maplibre}/dist/maplibre-gl.css`;
+    document.head.appendChild(style);
+    const maplibregl = await require(`${cdn}/maplibre-gl@${version_maplibre}/dist/maplibre-gl.js`);
+    const pmtiles = await import(`${cdn}/pmtiles@${version_pmtiles}/+esm`);
+    if (!maplibregl?.Map || !pmtiles?.Protocol) throw new Error("MapLibre ou pmtiles incomplet après chargement");
+    // Apprend a MapLibre a lire les adresses pmtiles://, comme Cartofine
+    const protocole = new pmtiles.Protocol();
+    maplibregl.addProtocol("pmtiles", protocole.tile);
+    return maplibregl;
+  } catch (erreur) {
+    return new Error(`bibliothèques de la carte non chargées (${erreur.message})`);
+  }
+}
+
+// Charge les outils qui lisent les carreaux au niveau de zoom choisi : pmtiles lit
+// un morceau du fichier, vector-tile et pbf le decodent, proj4 passe les coins des
+// carreaux en degres ; en cas d'echec, garde l'erreur
+version_vector_tile = "2.0.4"
+version_pbf = "4.0.1"
+version_proj4 = "2.23.0"
+
+outils_carreaux = {
+  try {
+    const [pmtiles, vector_tile, pbf, proj4] = await Promise.all([
+      import(`${cdn}/pmtiles@${version_pmtiles}/+esm`),
+      import(`${cdn}/@mapbox/vector-tile@${version_vector_tile}/+esm`),
+      import(`${cdn}/pbf@${version_pbf}/+esm`),
+      import(`${cdn}/proj4@${version_proj4}/+esm`)
+    ]);
+    return {PMTiles: pmtiles.PMTiles, VectorTile: vector_tile.VectorTile, Pbf: pbf.default, proj4: proj4.default};
+  } catch (erreur) {
+    return new Error(`outils des carreaux non chargés (${erreur.message})`);
+  }
+}
+
+// Lit la mer transmise par R ; en cas d'echec, garde l'erreur : la carte se fait
+// alors sans colorer la mer hors couverture
+mer_france = {
+  try {
+    return JSON.parse(en_texte(mer_geojson));
+  } catch (erreur) {
+    return new Error(`mer illisible (${erreur.message})`);
+  }
+}
+
+// Donne l'adresse des fichiers de carreaux, comme environment.js de Cartofine.
+// Lit les fichiers du dossier public tiles du depot projet-insee-didoc du SSP Cloud ;
+// Cartofine lit les siens sur https://tiles.insee.fr
+tiles_url = "https://minio.lab.sspcloud.fr/projet-insee-didoc/tiles"
+
+// Execute la configuration de Cartofine et garde ce que la carte utilise ; en cas
+// d'echec, garde l'erreur
+cartofine = {
+  try {
+    const lire = new Function("TILES_URL", `${en_texte(configuration_cartofine)}
+return {SOURCES, INDICATORS_CONF, TERRITORIES, BACKGROUND_LIST, DEFAULT_BACKGROUND,
+  DEFAULT_FILL_OPACITY, GRID_LINE_WIDTH};`);
+    return lire(tiles_url);
+  } catch (erreur) {
+    return new Error(`configuration de Cartofine illisible (${erreur.message})`);
+  }
+}
+```
+
+::: {.content-hidden when-format="html"}
+## Carte – réglages
+:::
+
+```{ojs}
+//| label: carte-reglages
+// Fixe la taille de la carte dessinee, en pixels CSS, aux proportions du bloc
+// carte (1 063,7 x 666,6 pt sur l'A0) : elle regle la taille des noms de l'IGN par
+// rapport a la carte, environ 20 pt sur l'A0
+largeur_carte_px = 640
+hauteur_carte_px = 401
+
+// Fixe la largeur de l'image de la carte, en pixels, selon le format : environ
+// 300 points par pouce, 4 096 pixels au plus (limite de MapLibre par defaut),
+// atteints en A0
+taille_max_image_carte = 4096
+largeurs_image_carte = ({A4: 1100, A3: 1550, A2: 2200, A1: 3100, A0: taille_max_image_carte})
+
+// Donne les unites retirees de la fin du libelle de l'indicateur pour le titre de la
+// carte, comme "(%)" ; toute autre parenthese finale, comme "(femme)", reste
+unites_titre_carte = ["%", "€", "m²"]
+
+// Fixe la marge autour du territoire (en % de la largeur et de la hauteur) et la
+// largeur minimale de la carte (en metres reels)
+marge_carte = 5
+largeur_min_carte_m = 5100
+
+// Choisit le niveau de zoom des carreaux selon la largeur reelle de la carte : 11
+// jusqu'a 50 km, 10 jusqu'a 250 km, 7 au-dela. Au zoom 11,
+// carreaux de 200 m (Filosofi) ou de 1 km (RP) ; de 8 a 10, de 1 km ; de 3 a 7,
+// de 20 km. Donne aussi la plus grande taille de carreau a chaque zoom, qui fixe
+// la bande lue autour de la carte pour le lissage
+zooms_carreaux = [
+  {largeur_max_m: 50000, zoom: 11, carreau_max_m: 1000},
+  {largeur_max_m: 250000, zoom: 10, carreau_max_m: 1000},
+  {largeur_max_m: Infinity, zoom: 7, carreau_max_m: 20000}
+]
+
+// Fixe le rayon du lissage des carreaux, en nombre de carreaux : jusqu'a 2, le
+// lissage ne cree aucun carreau (regle de btb)
+rayon_lissage_carreaux = 2
+
+// Fixe les hachures des carreaux imputes, dessinees dans chaque carreau : un trait
+// (sa diagonale) pour un carreau de moins de seuil_trois_traits_px pixels CSS de large
+// sur la carte, trois au-dela. Trait noir d'un pixel CSS, a demi transparent, comme le
+// motif de Cartofine
+seuil_trois_traits_px = 12
+epaisseur_hachures_px = 1
+opacite_hachures = 0.5
+
+// Fixe le nombre de classes de la carte, calculees par la methode de Fisher-Jenks
+// (style fisher de classInt dans R) sur les carreaux de la carte : au plus ce nombre,
+// moins si les valeurs ne suffisent pas
+nb_classes_max = 6
+
+// Fixe le nombre de chiffres significatifs des bornes des classes, sans decimale ;
+// les parts en % sont arrondies a l'entier
+chiffres_bornes = 3
+
+// Fixe l'ombre autour du territoire : largeur en part de la largeur du territoire
+// (4 %), flou en part de cette largeur, opacite du noir
+ombre_largeur = 0.04
+ombre_flou = 0.5
+ombre_opacite = 0.72
+
+// Fixe la resolution de l'image de l'ombre, en pixels par pixel CSS de la carte : la
+// meme pour tous les formats, pour que son calcul prenne toujours le meme temps
+resolution_ombre = 2
+
+// Donne la definition proj4 des projections des carreaux, lues dans leur
+// identifiant : Lambert azimutale europeenne pour la metropole, UTM pour l'outre-mer
+projections_carreaux = ({
+  "3035": "+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs",
+  "5490": "+proj=utm +zone=20 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs",
+  "2972": "+proj=utm +zone=22 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs",
+  "2975": "+proj=utm +zone=40 +south +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs",
+  "4471": "+proj=utm +zone=38 +south +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs"
+})
+
+// Fixe le trait du contour du territoire : noir, 3 pt sur l'A0, soit 1,8 pixel CSS
+// sur la carte de 640 pixels
+couleur_contour = "#000000"
+epaisseur_contour_px = 1.8
+
+// Fixe le trait des limites interieures (departements d'une region) : gris G6 de la
+// charte, la moitie du contour, soit 0,9 pixel CSS
+couleur_limites = "#666666"
+epaisseur_limites_px = 0.9
+
+// Donne pour chaque fond de Cartofine propose par la page l'adresse de son style
+// (pour l'IGN, l'original, dont Cartofine garde une copie avec l'attribution
+// ajoutee), son credit, ecrit dans la source, la couche du style qui donne la
+// couleur de la mer hors couverture (aucune pour OpenStreetMap, dont les tuiles
+// dessinent deja la mer) et l'eau a mettre en couleur dans le style, avant le
+// dessin : la couleur et les couches du style qui la recoivent (aucune pour
+// OpenStreetMap, dont l'eau est deja bleue)
+fonds_carte = ({
+  ign_gris: {
+    style: "https://data.geopf.fr/annexes/ressources/vectorTiles/styles/PLAN.IGN/gris.json",
+    credit: "IGN",
+    couche_mer: "hydro surfacique",
+    eau: {
+      // Bleu de l'eau du Plan IGN standard
+      couleur: "#AAD5E9",
+      couches: [
+        // Mer, ocean, lacs, bassins et fleuves larges, en surface
+        "hydro surfacique",
+        // Rivieres, fleuves et canaux, en traits
+        "réseau hydro - cours d'eau",
+        "réseau hydro - cours d'eau moyen",
+        "réseau hydro - cours d'eau large",
+        "réseau hydro - canal",
+        "réseau hydro - cours d'eau superieur",
+        "réseau hydro - canal superieur"
+      ]
+    }
+  },
+  etalab_bright: {
+    style: "https://openmaptiles.geo.data.gouv.fr/styles/osm-bright/style.json",
+    credit: "Contributeurs OpenStreetMap",
+    couche_mer: null,
+    eau: null
+  }
+})
+
+// Donne pour chaque niveau la couche ADMIN EXPRESS de l'IGN qui porte son contour,
+// et le champ de son code
+couches_ign = ({
+  COM: {couche: "commune", champ: "code_insee"},
+  ARM: {couche: "arrondissement_municipal", champ: "code_insee"},
+  EPCI: {couche: "epci", champ: "code_siren"},
+  DEP: {couche: "departement", champ: "code_insee"},
+  REG: {couche: "region", champ: "code_insee"},
+  ARR: {couche: "arrondissement", champ: "code_insee"}
+})
+```
+
+::: {.content-hidden when-format="html"}
+## Carte – outils
+:::
+
+```{ojs}
+//| label: carte-outils
+// Lit le contour du territoire, ADMIN EXPRESS, par le service WFS de l'IGN, et son
+// emprise, en degres [ouest, sud, est, nord] ; pour la France, l'emprise de la
+// France metropolitaine de Cartofine, sans contour. Relance la requete jusqu'a 3
+// fois en cas d'echec
+lire_contour = async choix => {
+  if (choix.GEO_OBJECT === "FRANCE") {
+    return {emprise: cartofine.TERRITORIES.find(t => t.id === "METRO").bbox, contour: null};
+  }
+  // Donne la raison des echecs definitifs, ou reessayer n'y changerait rien : type de
+  // territoire sans carte, ou code sans contour a l'IGN (geographie differente)
+  const reglage = couches_ign[choix.GEO_OBJECT];
+  if (!reglage) {
+    throw Object.assign(new Error("pas de carte pour ce type de territoire"), {raison: "type-sans-carte"});
+  }
+  const contour = await lire_ign(reglage, [choix.GEO]);
+
+  const emprise = calculer_emprise(contour);
+  if (!emprise) {
+    throw Object.assign(new Error(`contour introuvable à l’IGN pour le code ${choix.GEO}`), {raison: "sans-contour"});
+  }
+  return {emprise, contour};
+}
+
+// Calcule l'emprise de contours GeoJSON, en degres [ouest, sud, est, nord] : rassemble
+// les coordonnees de tous les polygones (longitude, latitude, a la suite) ; null s'il
+// n'y en a aucune
+calculer_emprise = contours => {
+  const nombres = (contours.features ?? []).flatMap(f => f.geometry ? f.geometry.coordinates.flat(Infinity) : []);
+  if (nombres.length === 0) return null;
+  const longitudes = nombres.filter((_, i) => i % 2 === 0);
+  const latitudes = nombres.filter((_, i) => i % 2 === 1);
+  return [d3.min(longitudes), d3.min(latitudes), d3.max(longitudes), d3.max(latitudes)];
+}
+
+// Lit au service WFS de l'IGN les contours ADMIN EXPRESS d'une liste de codes, dans
+// une couche de couches_ign, en GeoJSON et en degres. Relance la requete jusqu'a 3
+// fois en cas d'echec
+lire_ign = async (reglage, codes) => {
+  const parametres = new URLSearchParams({
+    service: "WFS",
+    version: "2.0.0",
+    request: "GetFeature",
+    typeNames: `ADMINEXPRESS-COG-CARTO.LATEST:${reglage.couche}`,
+    outputFormat: "application/json",
+    srsName: "CRS:84",
+    propertyName: `${reglage.champ},geometrie`,
+    cql_filter: codes.length === 1
+      ? `${reglage.champ}='${codes[0]}'`
+      : `${reglage.champ} IN (${codes.map(code => `'${code}'`).join(",")})`
+  });
+  const url = `https://data.geopf.fr/wfs/ows?${parametres}`;
+
+  let resultat = null;
+  for (let essai = 1; essai <= 3 && resultat === null; essai++) {
+    try {
+      const reponse = await fetch(url);
+      if (!reponse.ok) throw new Error(`statut ${reponse.status}`);
+      resultat = await reponse.json();
+    } catch (erreur) {
+      if (essai === 3) throw new Error(`le service de l’IGN n’a pas répondu (${erreur.message})`);
+      await new Promise(r => setTimeout(r, 2000));
+    }
+  }
+  return resultat;
+}
+
+// Donne les limites interieures a tracer en gris pour un territoire, lues dans la
+// table d'appartenance : les departements d'une region ; pour la carte de
+// l'intercommunalite d'une commune ou d'un arrondissement municipal, les communes de
+// son EPCI, sur lesquelles la carte est alors cadree ; aucune sinon
+limites_interieures = (choix, carte_epci) => {
+  if (choix.GEO_OBJECT === "REG" && choix.DEPARTEMENTS) {
+    return {reglage: couches_ign.DEP, codes: choix.DEPARTEMENTS.split(" "), nom: "départements", cadrer: false};
+  }
+  if (carte_epci && ["COM", "ARM"].includes(choix.GEO_OBJECT) && choix.EPCI) {
+    const codes = liste_territoires
+      .filter(d => d.GEO_OBJECT === "COM" && d.EPCI === choix.EPCI)
+      .map(d => d.GEO);
+    return {reglage: couches_ign.COM, codes, nom: "communes de l’intercommunalité", cadrer: true};
+  }
+  return null;
+}
+
+// Prepare le style d'un fond pour MapLibre : son adresse telle quelle si le fond n'a
+// pas d'eau a mettre en couleur ; sinon, lit le style et donne la couleur de l'eau aux
+// couches choisies (surfaces : remplissage et bord ; traits : couleur du trait), avant
+// tout dessin. Compare les noms des couches sans tenir compte des espaces en trop
+// (certains noms de l'IGN finissent par une espace). Renvoie aussi les couches choisies
+// absentes du style
+preparer_style = async fond => {
+  const reglage = fonds_carte[fond];
+  if (!reglage.eau) return {style: reglage.style, absentes: []};
+  const reponse = await fetch(reglage.style);
+  if (!reponse.ok) throw new Error(`style du fond illisible (statut ${reponse.status})`);
+  const style = await reponse.json();
+  const simplifier = nom => String(nom).replace(/\s+/g, " ").trim();
+  const choisies = new Set(reglage.eau.couches.map(simplifier));
+  const proprietes = {fill: ["fill-color", "fill-outline-color"], line: ["line-color"]};
+  const trouvees = new Set();
+  for (const couche of style.layers) {
+    const nom = simplifier(couche.id);
+    if (!choisies.has(nom) || !proprietes[couche.type]) continue;
+    couche.paint = couche.paint ?? {};
+    for (const propriete of proprietes[couche.type]) couche.paint[propriete] = reglage.eau.couleur;
+    trouvees.add(nom);
+  }
+  return {style, absentes: [...choisies].filter(nom => !trouvees.has(nom))};
+}
+
+// Passe des degres aux coordonnees Mercator (EPSG:3857), en metres, et inversement
+rayon_terre = 6378137
+vers_mercator = ([lon, lat]) => [
+  rayon_terre * lon * Math.PI / 180,
+  rayon_terre * Math.log(Math.tan(Math.PI / 4 + lat * Math.PI / 360))
+]
+vers_degres = ([x, y]) => [
+  x / rayon_terre * 180 / Math.PI,
+  (2 * Math.atan(Math.exp(y / rayon_terre)) - Math.PI / 2) * 180 / Math.PI
+]
+
+// Cadre la carte : donne a l'emprise les
+// proportions de la carte, impose la largeur minimale, ajoute la marge de chaque
+// cote. Renvoie le centre (en degres), le zoom de MapLibre qui donne cette largeur
+// a la carte (monde de 512 pixels au zoom 0) et la largeur reelle de la carte, en
+// metres (la largeur Mercator divisee par le facteur de Mercator au centre)
+cadrer_carte = emprise => {
+  const ratio = largeur_carte_px / hauteur_carte_px;
+  let [xmin, ymin] = vers_mercator([emprise[0], emprise[1]]);
+  let [xmax, ymax] = vers_mercator([emprise[2], emprise[3]]);
+  const largeur = xmax - xmin;
+  const hauteur = ymax - ymin;
+  if (largeur / hauteur > ratio) {
+    const ajout = (largeur / ratio - hauteur) / 2;
+    ymin -= ajout;
+    ymax += ajout;
+  } else {
+    const ajout = (hauteur * ratio - largeur) / 2;
+    xmin -= ajout;
+    xmax += ajout;
+  }
+  const cx = (xmin + xmax) / 2;
+  const cy = (ymin + ymax) / 2;
+  const facteur = 1 / Math.cos(2 * Math.atan(Math.exp(cy / rayon_terre)) - Math.PI / 2);
+  const largeur_base = Math.max(xmax - xmin, largeur_min_carte_m * facteur);
+  const largeur_visible = largeur_base * (1 + 2 * marge_carte / 100);
+  return {
+    centre: vers_degres([cx, cy]),
+    zoom: Math.log2(largeur_carte_px * 2 * Math.PI * rayon_terre / (512 * largeur_visible)),
+    largeur_m: largeur_visible / facteur
+  };
+}
+
+// Liste les tuiles du niveau de zoom choisi qui couvrent la carte : la tuile du
+// centre et ses voisines, sur la largeur et la hauteur de la carte (monde de 512
+// pixels au zoom 0, comme dans MapLibre), plus une bande autour de la carte, en
+// metres reels (0 par defaut)
+tuiles_carte = (cadre, zoom, bande_m = 0) => {
+  const n = 2 ** zoom;
+  const [lon, lat] = cadre.centre;
+  const angle = lat * Math.PI / 180;
+  const x = (lon + 180) / 360 * n;
+  const y = (1 - Math.log(Math.tan(angle) + 1 / Math.cos(angle)) / Math.PI) / 2 * n;
+  const echelle = 512 * 2 ** (cadre.zoom - zoom);
+  const bande_px = bande_m / (cadre.largeur_m / largeur_carte_px);
+  const dx = (largeur_carte_px / 2 + bande_px) / echelle;
+  const dy = (hauteur_carte_px / 2 + bande_px) / echelle;
+  const tuiles = [];
+  for (let tx = Math.floor(x - dx); tx <= Math.floor(x + dx); tx++) {
+    for (let ty = Math.floor(y - dy); ty <= Math.floor(y + dy); ty++) {
+      tuiles.push([zoom, ((tx % n) + n) % n, ty]);
+    }
+  }
+  return tuiles;
+}
+
+// Lit les carreaux de la carte au niveau de zoom choisi, dans le fichier pmtiles de
+// l'indicateur : decode chaque tuile, garde une seule fois chaque carreau (une
+// tuile deborde sur ses voisines), puis le reconstruit en carre exact a partir de
+// son identifiant (projection, taille et coin sud-ouest, par exemple
+// CRS3035RES200mN3017800E3501600). Lit aussi une
+// bande autour de la carte, en metres reels (0 par defaut). Garde la grille de chaque
+// carreau (projection, taille, coin sud-ouest), qui sert au lissage
+lire_carreaux = async (url, cadre, zoom, bande_m = 0) => {
+  if (outils_carreaux instanceof Error) throw outils_carreaux;
+  const {PMTiles, VectorTile, Pbf, proj4} = outils_carreaux;
+  const archive = new PMTiles(url);
+  const tuiles = tuiles_carte(cadre, zoom, bande_m);
+  const reponses = await Promise.all(tuiles.map(([z, x, y]) => archive.getZxy(z, x, y)));
+
+  const convertisseurs = new Map();
+  const carreaux = new Map();
+  for (const reponse of reponses) {
+    const couche = reponse ? new VectorTile(new Pbf(new Uint8Array(reponse.data))).layers.data : undefined;
+    if (!couche) continue;
+    for (let i = 0; i < couche.length; i++) {
+      const proprietes = couche.feature(i).properties;
+      if (proprietes.GEO === undefined) throw new Error("carreaux sans identifiant GEO");
+      if (carreaux.has(proprietes.GEO)) continue;
+      const morceaux = String(proprietes.GEO).match(/CRS(\d+)RES(\d+)m.*N(\d+)E(\d+)/);
+      if (!morceaux) throw new Error(`identifiant de carreau illisible (${proprietes.GEO})`);
+      const [, crs, res, nord, est] = morceaux.map(Number);
+      if (!projections_carreaux[crs]) throw new Error(`projection des carreaux inconnue (EPSG:${crs})`);
+      if (!convertisseurs.has(crs)) convertisseurs.set(crs, proj4(projections_carreaux[crs], "EPSG:4326"));
+      const convertir = convertisseurs.get(crs);
+      const coins = [[est, nord], [est + res, nord], [est + res, nord + res], [est, nord + res], [est, nord]]
+        .map(coin => convertir.forward(coin));
+      carreaux.set(proprietes.GEO, {
+        type: "Feature",
+        properties: proprietes,
+        geometry: {type: "Polygon", coordinates: [coins]},
+        grille: {crs, res, nord, est}
+      });
+    }
+  }
+  return {nb_tuiles: tuiles.length, carreaux: {type: "FeatureCollection", features: [...carreaux.values()]}};
+}
+
+// Lisse les carreaux par un noyau bisquare conservatif, comme btb::btb_smooth()
+// (methode de btb, InseeFrLab, licence GPL, reecrite ici a partir de sa description).
+// Chaque carreau repartit son numerateur et son denominateur entre lui-meme et les
+// carreaux presents dont le centre est a moins du rayon, avec le poids
+// (1 - d^2 / r^2)^2, d etant la distance entre les centres ; les poids sont ramenes a
+// une somme de 1, le total ne change donc pas. La part est recalculee ensuite par
+// l'expression des couleurs. Seuls les carreaux lus recoivent une part : aucun
+// carreau n'est cree, d'ou la limite a 2 carreaux de rayon. Une valeur manquante n'est
+// pas repartie et ne rend pas manquants ses voisins (btb le ferait) ; le carreau qui
+// la porte recoit quand meme les parts de ses voisins. Renvoie les carreaux lisses
+lisser_carreaux = (carreaux, conf, rayon) => {
+  if (rayon > 2) throw new Error(`lissage sur plus de 2 carreaux non prévu (rayon ${rayon})`);
+  const variables = [conf.numerator, conf.denominator].filter(v => v);
+
+  // Calcule le poids de chaque decalage, en carreaux, a moins du rayon
+  const portee = Math.ceil(rayon);
+  const decalages = [];
+  for (let dc = -portee; dc <= portee; dc++) {
+    for (let dl = -portee; dl <= portee; dl++) {
+      const d2 = dc * dc + dl * dl;
+      if (d2 < rayon * rayon) decalages.push({dc, dl, poids: (1 - d2 / (rayon * rayon)) ** 2});
+    }
+  }
+
+  // Range les carreaux par grille (projection et taille), sous leur colonne et leur
+  // ligne, avec les parts recues, a zero au depart
+  const cellules = new Map();
+  const cle = (g, colonne, ligne) => `${g.crs}-${g.res}-${colonne}-${ligne}`;
+  for (const carreau of carreaux.features) {
+    const g = carreau.grille;
+    cellules.set(cle(g, g.est / g.res, g.nord / g.res), {
+      carreau,
+      recu: Object.fromEntries(variables.map(v => [v, 0]))
+    });
+  }
+
+  // Repartit les valeurs de chaque carreau entre les carreaux presents a sa portee
+  for (const {carreau} of cellules.values()) {
+    const g = carreau.grille;
+    const [colonne, ligne] = [g.est / g.res, g.nord / g.res];
+    const voisins = decalages
+      .map(d => ({cellule: cellules.get(cle(g, colonne + d.dc, ligne + d.dl)), poids: d.poids}))
+      .filter(v => v.cellule);
+    const somme = voisins.reduce((s, v) => s + v.poids, 0);
+    for (const variable of variables) {
+      const valeur = carreau.properties[variable];
+      if (!Number.isFinite(valeur)) continue;
+      for (const v of voisins) v.cellule.recu[variable] += valeur * v.poids / somme;
+    }
+  }
+
+  // Remplace les valeurs de chaque carreau par celles qu'il a recues
+  const lisses = [...cellules.values()].map(({carreau, recu}) => ({
+    ...carreau,
+    properties: {...carreau.properties, ...recu}
+  }));
+  return {type: "FeatureCollection", features: lisses};
+}
+
+// Calcule l'indicateur sur chaque carreau, comme createMapboxExpression() de
+// Cartofine : -9999 quand le denominateur est nul, pour la couleur des valeurs
+// manquantes
+expression_indicateur = conf => {
+  if (!conf.denominator) return ["get", conf.numerator];
+  const rapport = ["/", ["get", conf.numerator], ["get", conf.denominator]];
+  return ["case", ["==", ["get", conf.denominator], 0], -9999, conf.percentage ? ["*", 100, rapport] : rapport];
+}
+
+// Calcule l'indicateur d'un carreau comme expression_indicateur ; null pour une
+// valeur manquante (valeur absente ou denominateur nul)
+valeur_carreau = (proprietes, conf) => {
+  const numerateur = proprietes[conf.numerator];
+  if (!Number.isFinite(numerateur)) return null;
+  if (!conf.denominator) return numerateur;
+  const denominateur = proprietes[conf.denominator];
+  if (!Number.isFinite(denominateur) || denominateur === 0) return null;
+  const rapport = numerateur / denominateur;
+  return conf.percentage ? 100 * rapport : rapport;
+}
+
+// Partage des valeurs triees en k classes par la methode de Fisher-Jenks, comme le
+// style fisher de classInt dans R : les classes qui rendent minimale la somme des
+// carres des ecarts a la moyenne de chaque classe (critere de Jenks).
+// Calcul exact de Fisher (programmation dynamique), accelere par dichotomie : le debut
+// de la derniere classe avance avec la fin des valeurs (methode Ckmeans de Wang et
+// Song). Renvoie l'indice du debut de chaque classe dans les valeurs triees
+decouper_fisher_jenks = (tries, k) => {
+  const n = tries.length;
+  // Centre les valeurs sur la mediane, pour limiter les erreurs d'arrondi, puis
+  // cumule les valeurs et leurs carres : le cout d'une suite de valeurs se calcule
+  // alors en une operation
+  const centre = tries[Math.floor(n / 2)];
+  const sommes = new Float64Array(n + 1);
+  const carres = new Float64Array(n + 1);
+  tries.forEach((x, i) => {
+    sommes[i + 1] = sommes[i] + (x - centre);
+    carres[i + 1] = carres[i] + (x - centre) ** 2;
+  });
+  const cout = (debut, fin) => {
+    const somme = sommes[fin + 1] - sommes[debut];
+    return carres[fin + 1] - carres[debut] - somme * somme / (fin - debut + 1);
+  };
+
+  // Calcule, pour chaque nombre de classes, le meilleur cout des valeurs 0 a fin et le
+  // debut de la derniere classe
+  let precedent = Float64Array.from({length: n}, (_, fin) => cout(0, fin));
+  const debuts = [new Int32Array(n)];
+  for (let c = 1; c < k; c++) {
+    const courant = new Float64Array(n).fill(Infinity);
+    const debut = new Int32Array(n);
+    const remplir = (fin_min, fin_max, debut_min, debut_max) => {
+      if (fin_min > fin_max) return;
+      const fin = (fin_min + fin_max) >> 1;
+      let meilleur = Infinity;
+      let choisi = Math.max(debut_min, c);
+      for (let d = Math.max(debut_min, c); d <= Math.min(debut_max, fin); d++) {
+        const total = precedent[d - 1] + cout(d, fin);
+        if (total < meilleur) {
+          meilleur = total;
+          choisi = d;
+        }
+      }
+      courant[fin] = meilleur;
+      debut[fin] = choisi;
+      remplir(fin_min, fin - 1, debut_min, choisi);
+      remplir(fin + 1, fin_max, choisi, debut_max);
+    };
+    remplir(c, n - 1, c, n - 1);
+    debuts.push(debut);
+    precedent = courant;
+  }
+
+  // Remonte du dernier debut au premier
+  const indices = new Array(k);
+  let fin = n - 1;
+  for (let c = k - 1; c >= 0; c--) {
+    indices[c] = c === 0 ? 0 : debuts[c][fin];
+    fin = indices[c] - 1;
+  }
+  return indices;
+}
+
+// Arrondit une borne de classe : a l'entier pour une part en %, sinon a
+// chiffres_bornes chiffres significatifs, sans decimale (19 742 donne 19 700)
+arrondir_borne = (x, conf) => {
+  if (conf.percentage) return Math.round(x);
+  const pas = Math.max(1, 10 ** (Math.floor(Math.log10(Math.abs(x))) - (chiffres_bornes - 1)));
+  return Math.round(x / pas) * pas;
+}
+
+// Calcule les classes de la carte a partir des valeurs de ses carreaux : bornes de
+// Fisher-Jenks, nb_classes_max classes au plus, moins s'il y a moins de valeurs
+// differentes.
+// Chaque borne est la plus petite valeur de sa classe, puis elle est arrondie ; une
+// borne qui laisserait une classe vide (bornes confondues par l'arrondi) est retiree.
+// Choisit les couleurs dans la palette de Cartofine : toutes pour 7 classes, sinon la
+// plus claire, la plus foncee et des teintes regulierement espacees entre les deux ;
+// la teinte du milieu pour une seule classe. Sans aucune valeur, garde les classes de
+// Cartofine
+calculer_classes = (valeurs, conf) => {
+  const tries = valeurs.filter(Number.isFinite).sort((a, b) => a - b);
+  if (tries.length === 0) {
+    return {bornes: conf.classes, couleurs: conf.palette.slice(0, conf.classes.length + 1)};
+  }
+  const k = Math.min(nb_classes_max, new Set(tries).size);
+  const arrondies = decouper_fisher_jenks(tries, k).slice(1).map(i => arrondir_borne(tries[i], conf));
+
+  // Compte les valeurs inferieures a une borne (recherche par dichotomie)
+  const nb_sous = borne => {
+    let bas = 0;
+    let haut = tries.length;
+    while (bas < haut) {
+      const milieu = (bas + haut) >> 1;
+      if (tries[milieu] < borne) bas = milieu + 1; else haut = milieu;
+    }
+    return bas;
+  };
+  const bornes = [];
+  for (const borne of arrondies) {
+    const precedente = bornes.length > 0 ? nb_sous(bornes.at(-1)) : 0;
+    if (nb_sous(borne) > precedente && nb_sous(borne) < tries.length) bornes.push(borne);
+  }
+
+  const nb = bornes.length + 1;
+  const dernier = conf.palette.length - 1;
+  const couleurs = nb === 1
+    ? [conf.palette[Math.floor(dernier / 2)]]
+    : d3.range(nb).map(i => conf.palette[Math.round(i * dernier / (nb - 1))]);
+  return {bornes, couleurs};
+}
+
+// Dit si un carreau touche le cadre de la carte (limites de MapLibre, en degres)
+dans_cadre = (carreau, limites) => {
+  const coins = carreau.geometry.coordinates[0];
+  const longitudes = coins.map(c => c[0]);
+  const latitudes = coins.map(c => c[1]);
+  return Math.max(...longitudes) >= limites.getWest() && Math.min(...longitudes) <= limites.getEast()
+    && Math.max(...latitudes) >= limites.getSouth() && Math.min(...latitudes) <= limites.getNorth();
+}
+
+// Donne a chaque carreau la couleur de sa classe, comme createMapboxStep() de
+// Cartofine, avec les classes de la carte : gris pour les valeurs manquantes, puis une
+// couleur par classe
+couleurs_classes = (conf, classes) => [
+  "step", expression_indicateur(conf),
+  "#C7C6C6", -999, classes.couleurs[0],
+  ...classes.bornes.flatMap((borne, i) => [borne, classes.couleurs[i + 1]])
+]
+
+// Trace les hachures des carreaux imputes : dans chaque carreau, des traits
+// paralleles a sa diagonale descendante (du coin nord-ouest au coin sud-est), cales
+// sur ses coins, pour que chaque carreau impute ait ses traits a toutes les echelles.
+// Un trait, la diagonale, pour un carreau de moins de seuil_trois_traits_px pixels CSS
+// de large sur la carte ; trois sinon, la diagonale et les deux traits qui passent par
+// le milieu des cotes, qui se prolongent d'un carreau impute a son voisin. Renvoie
+// les traits en lignes GeoJSON, en degres
+tracer_hachures = (carreaux, cadre) => {
+  const metres_par_px = cadre.largeur_m / largeur_carte_px;
+  const traits = [];
+  for (const carreau of carreaux.features) {
+    if (carreau.properties.OBS_STATUS !== "I") continue;
+    // Prend les coins du carreau, en degres, dans l'ordre de lire_carreaux : sud-ouest,
+    // sud-est, nord-est, nord-ouest
+    const [so, se, ne, no] = carreau.geometry.coordinates[0];
+    // Donne un point du carreau : u va de l'ouest (0) a l'est (1), v du nord (0) au
+    // sud (1)
+    const point = (u, v) => [0, 1].map(k =>
+      (1 - u) * (1 - v) * no[k] + u * (1 - v) * ne[k] + u * v * se[k] + (1 - u) * v * so[k]);
+    const decalages = carreau.grille.res / metres_par_px < seuil_trois_traits_px ? [0] : [-0.5, 0, 0.5];
+    for (const d of decalages) {
+      const debut = d >= 0 ? point(d, 0) : point(0, -d);
+      const fin = d >= 0 ? point(1, 1 - d) : point(1 + d, 1);
+      traits.push({type: "Feature", properties: {}, geometry: {type: "LineString", coordinates: [debut, fin]}});
+    }
+  }
+  return {type: "FeatureCollection", features: traits};
+}
+
+// Attend un evenement de la carte ; abandonne apres le delai, avec la derniere
+// erreur signalee par MapLibre s'il y en a une
+attendre_carte = (carte, evenement, erreurs, delai = 60000) => new Promise((resolve, reject) => {
+  const minuteur = setTimeout(() => {
+    const detail = erreurs.length > 0 ? message_erreur_carte(erreurs.at(-1)) : `rien après ${delai / 1000}\u00a0s`;
+    reject(new Error(detail));
+  }, delai);
+  carte.once(evenement, () => {
+    clearTimeout(minuteur);
+    resolve();
+  });
+})
+
+// Ecrit une erreur de MapLibre, avec la source en cause s'il la donne
+message_erreur_carte = e => {
+  const message = e.error?.message ?? String(e.error ?? "erreur inconnue");
+  return e.sourceId ? `${message} (source ${e.sourceId})` : message;
+}
+
+// Dessine l'ombre autour d'une zone (contours GeoJSON), en pixels : peint la zone en
+// noir sur une image aux proportions de
+// la carte, la floute, puis retire l'interieur. L'image a toujours la meme taille,
+// quels que soient le format et le territoire : le temps du flou ne depend ni de l'un
+// ni de l'autre. Renvoie l'image (adresse data:) et les coins de la carte, en degres,
+// pour la poser dans MapLibre ; null si le navigateur ne sait pas flouter une image ou
+// si la zone est vide
+dessiner_ombre = (carte, contours) => {
+  const largeur = Math.round(largeur_carte_px * resolution_ombre);
+  const hauteur = Math.round(hauteur_carte_px * resolution_ombre);
+  const toile = document.createElement("canvas");
+  toile.width = largeur;
+  toile.height = hauteur;
+  const contexte = toile.getContext("2d");
+  if (!("filter" in contexte)) return null;
+
+  // Passe chaque sommet en pixels de l'image et trace tous les polygones dans un seul
+  // chemin : la limite commune de deux polygones voisins ne laisse pas de trait. Mesure
+  // en meme temps la largeur de la zone, en pixels CSS
+  const chemin = new Path2D();
+  let x_min = Infinity;
+  let x_max = -Infinity;
+  for (const objet of contours.features ?? []) {
+    const geometrie = objet.geometry;
+    if (!geometrie) continue;
+    const polygones = geometrie.type === "Polygon" ? [geometrie.coordinates]
+      : geometrie.type === "MultiPolygon" ? geometrie.coordinates : [];
+    for (const anneau of polygones.flat()) {
+      anneau.forEach((sommet, i) => {
+        const point = carte.project(sommet);
+        x_min = Math.min(x_min, point.x);
+        x_max = Math.max(x_max, point.x);
+        if (i === 0) {
+          chemin.moveTo(point.x * resolution_ombre, point.y * resolution_ombre);
+        } else {
+          chemin.lineTo(point.x * resolution_ombre, point.y * resolution_ombre);
+        }
+      });
+      chemin.closePath();
+    }
+  }
+  if (!(x_max > x_min)) return null;
+
+  // Peint la zone en noir, floutee, puis retire l'interieur de la zone ; la regle
+  // pair-impair garde les trous (enclaves) a l'exterieur
+  const flou = (x_max - x_min) * ombre_largeur * ombre_flou * resolution_ombre;
+  contexte.filter = `blur(${flou}px)`;
+  contexte.fill(chemin, "evenodd");
+  contexte.filter = "none";
+  contexte.globalCompositeOperation = "destination-out";
+  contexte.fill(chemin, "evenodd");
+
+  // Donne les coins de la carte en degres, dans l'ordre attendu par MapLibre : haut
+  // gauche, haut droite, bas droite, bas gauche
+  const coins = [[0, 0], [largeur_carte_px, 0], [largeur_carte_px, hauteur_carte_px], [0, hauteur_carte_px]]
+    .map(coin => carte.unproject(coin).toArray());
+  return {url: toile.toDataURL("image/png"), coins};
+}
+
+// Ecrit une borne de classe avec l'espace des milliers et la virgule decimale
+formater_borne = x => {
+  const [entier, decimales] = String(x).split(".");
+  return separer_milliers(entier) + (decimales ? `,${decimales}` : "");
+}
+```
+
+::: {.content-hidden when-format="html"}
+## Carte – dessin et légende
+:::
+
+```{ojs}
+//| label: carte-dessin
+// Dessine la carte hors de la vue, comme Cartofine : fond, carreaux de l'indicateur
+// sous les noms, a l'opacite choisie, filet blanc entre les carreaux, hachures des
+// carreaux imputes, ombre autour du territoire (ou de l'intercommunalite), limites
+// interieures en gris, contour du territoire en noir ;
+// cadre la carte d'une commune ou d'un arrondissement municipal sur son
+// intercommunalite si c'est demande ; lisse les carreaux si c'est demande ; puis en
+// fait une image PNG, placee dans un SVG pour Typst.
+// Renvoie aussi la legende du bloc. Signale dans la console du navigateur les
+// anomalies qui n'arretent pas la carte ; en cas d'echec, renvoie carte-disponible a
+// faux, sans envoyer d'erreur, avec la raison d'un echec definitif (type de territoire
+// sans carte, territoire sans contour a l'IGN) ; aucune raison pour un echec passager
+// (service qui n'a pas repondu)
+dessiner_carte = async (choix, cle_indicateur, format, lissage, fond, carte_epci, opacite) => {
+  let etape = "préparation";
+  let carte = null;
+  let conteneur = null;
+
+  try {
+    if (bibliotheque_carte instanceof Error) throw bibliotheque_carte;
+    if (cartofine instanceof Error) throw cartofine;
+    const conf = cartofine.INDICATORS_CONF[cle_indicateur];
+    if (!conf) throw new Error(`indicateur absent de Cartofine (${cle_indicateur})`);
+    if (!fonds_carte[fond]) throw new Error(`fond sans style connu (${fond})`);
+
+    // Lit le contour du territoire et cadre la carte
+    etape = "lecture du contour";
+    const {emprise: emprise_territoire, contour} = await lire_contour(choix);
+
+    // Lance la lecture des limites interieures (departements d'une region, communes de
+    // l'intercommunalite) ; garde le resultat ou l'erreur
+    const limites = limites_interieures(choix, carte_epci);
+    const lecture_limites = limites
+      ? lire_ign(limites.reglage, limites.codes).then(r => ({ok: true, contours: r}), erreur => ({ok: false, erreur}))
+      : null;
+
+    // Cadre la carte sur le territoire, ou sur les communes de l'intercommunalite si
+    // c'est demande ; sur le territoire si elles n'ont pas pu etre lues
+    let emprise = emprise_territoire;
+    if (limites?.cadrer) {
+      const resultat_limites = await lecture_limites;
+      const emprise_limites = resultat_limites.ok ? calculer_emprise(resultat_limites.contours) : null;
+      if (emprise_limites) emprise = emprise_limites;
+    }
+    const cadre = cadrer_carte(emprise);
+
+    // Lance la lecture des carreaux au niveau de zoom choisi, pendant le dessin du
+    // fond ; garde le resultat ou l'erreur. Pour le lissage, lit aussi une bande de
+    // deux rayons autour de la carte : les carreaux du bord recoivent alors les memes
+    // parts que si toute la France etait lissee
+    const zone_carreaux = zooms_carreaux.find(z => cadre.largeur_m <= z.largeur_max_m);
+    const zoom_carreaux = zone_carreaux.zoom;
+    const bande_lissage_m = lissage ? 2 * rayon_lissage_carreaux * zone_carreaux.carreau_max_m : 0;
+    const lecture_carreaux = lire_carreaux([].concat(conf.source.tiles_url)[0], cadre, zoom_carreaux, bande_lissage_m)
+      .then(r => ({ok: true, ...r}), erreur => ({ok: false, erreur}));
+
+    // Prepare le style du fond, avec l'eau deja en couleur
+    etape = "lecture du style du fond";
+    const {style: style_fond, absentes} = await preparer_style(fond);
+    if (absentes.length > 0) console.warn(`Carte : couches d’eau absentes du style (${absentes.join(", ")})`);
+
+    // Dessine la carte dans un cadre place hors de l'ecran, a la taille choisie ;
+    // la resolution de l'image depend du format
+    etape = "dessin du fond et des carreaux";
+    const ratio = largeurs_image_carte[format] / largeur_carte_px;
+    conteneur = document.createElement("div");
+    conteneur.style.cssText = `position: fixed; left: -10000px; top: 0; width: ${largeur_carte_px}px; height: ${hauteur_carte_px}px;`;
+    document.body.appendChild(conteneur);
+    const erreurs = [];
+    carte = new bibliotheque_carte.Map({
+      container: conteneur,
+      style: style_fond,
+      center: cadre.centre,
+      zoom: cadre.zoom,
+      pixelRatio: ratio,
+      maxCanvasSize: [taille_max_image_carte, taille_max_image_carte],
+      interactive: false,
+      attributionControl: false,
+      renderWorldCopies: false,
+      // Affiche les noms tout de suite, sans fondu, et garde l'image pour la copier
+      fadeDuration: 0,
+      canvasContextAttributes: {preserveDrawingBuffer: true, antialias: true}
+    });
+    carte.on("error", e => erreurs.push(e));
+    await attendre_carte(carte, "load", erreurs);
+
+    // Colore la mer que le Plan IGN laisse en blanc au-dela de sa couverture : dessine
+    // la mer de data/mer.gpkg, dans la couleur de
+    // la mer du style, juste au-dessus de sa premiere couche (le fond blanc des tuiles,
+    // qui couvre aussi la mer hors couverture) et sous toutes les autres ; la mer de
+    // l'IGN, la ou elle existe, la recouvre. Rien pour un fond sans couche de mer
+    // donnee (OpenStreetMap)
+    const couche_mer = fonds_carte[fond].couche_mer;
+    if (couche_mer) {
+      const couleur_mer = carte.getLayer(couche_mer) ? carte.getPaintProperty(couche_mer, "fill-color") : undefined;
+      if (mer_france instanceof Error) {
+        console.warn(`Carte : mer hors couverture non colorée (${mer_france.message})`);
+      } else if (!couleur_mer) {
+        console.warn("Carte : couleur de la mer introuvable dans le style, mer hors couverture non colorée");
+      } else {
+        carte.addSource("mer", {type: "geojson", data: mer_france});
+        carte.addLayer({id: "mer", type: "fill", source: "mer", paint: {"fill-color": couleur_mer}},
+          carte.getStyle().layers[1].id);
+      }
+    }
+
+    // Ajoute les carreaux sous les noms du fond, dans l'ordre de Cartofine ; les met
+    // au-dessus de tout si la couche des noms manque
+    const avant_noms = cartofine.BACKGROUND_LIST[fond].beforeId;
+    const avant = avant_noms && carte.getLayer(avant_noms) ? avant_noms : undefined;
+    if (avant_noms && !avant) console.warn("Carte : couche des noms introuvable, carreaux par-dessus les noms");
+    // Donne a MapLibre les carreaux lus, sans simplifier leur forme ; des carreaux non
+    // lus (fichier absent, serveur qui ne repond pas) arretent la carte
+    const lecture = await lecture_carreaux;
+    if (!lecture.ok) throw lecture.erreur;
+    if (lissage) lecture.carreaux = lisser_carreaux(lecture.carreaux, conf, rayon_lissage_carreaux);
+    // Calcule les classes sur les carreaux du cadre de la carte, lisses s'il le faut,
+    // sans la bande lue en plus pour le lissage
+    const bords_carte = carte.getBounds();
+    const classes = calculer_classes(
+      lecture.carreaux.features.filter(f => dans_cadre(f, bords_carte)).map(f => valeur_carreau(f.properties, conf)),
+      conf
+    );
+    carte.addSource("carreaux", {type: "geojson", data: lecture.carreaux, tolerance: 0});
+    carte.addLayer({
+      id: "carreaux_ligne", type: "line", source: "carreaux",
+      paint: {"line-color": "#FFFFFF", "line-width": cartofine.GRID_LINE_WIDTH, "line-opacity": opacite}
+    }, avant);
+    carte.addLayer({
+      id: "carreaux_fond", type: "fill", source: "carreaux",
+      paint: {"fill-color": couleurs_classes(conf, classes), "fill-opacity": opacite}
+    }, "carreaux_ligne");
+    // Hachure les carreaux imputes ; ni la population ni une carte lissee n'en ont, ou chaque carreau melange sa valeur et celles de ses voisins
+    const avec_hachures = cle_indicateur !== "population" && !lissage;
+    if (avec_hachures) {
+      carte.addSource("hachures", {type: "geojson", data: tracer_hachures(lecture.carreaux, cadre), tolerance: 0});
+      carte.addLayer({
+        id: "hachures", type: "line", source: "hachures",
+        paint: {
+          "line-color": "#000000",
+          "line-width": epaisseur_hachures_px,
+          "line-opacity": opacite_hachures * opacite
+        }
+      }, avant);
+    }
+    // Pose l'ombre autour du territoire, au-dessus des carreaux, sous les limites
+    // interieures, le contour et les noms ; autour de l'intercommunalite pour sa carte
+    // (communes de l'EPCI peintes ensemble). Une ombre impossible n'arrete pas la carte
+    const resultat_cadrage = limites?.cadrer ? await lecture_limites : null;
+    const zone_ombre = resultat_cadrage?.ok ? resultat_cadrage.contours : contour;
+    if (zone_ombre) {
+      try {
+        const ombre = dessiner_ombre(carte, zone_ombre);
+        if (ombre) {
+          carte.addSource("ombre", {type: "image", url: ombre.url, coordinates: ombre.coins});
+          carte.addLayer({
+            id: "ombre", type: "raster", source: "ombre",
+            paint: {"raster-opacity": ombre_opacite, "raster-fade-duration": 0}
+          }, avant);
+        } else {
+          console.warn("Carte : ombre non dessinée (flou non pris en charge par le navigateur ou zone vide)");
+        }
+      } catch (erreur) {
+        console.warn("Carte : ombre non dessinée", erreur);
+      }
+    }
+
+    // Trace les limites interieures en gris, sous le contour du territoire ; des limites
+    // non lues n'arretent pas la carte
+    if (lecture_limites) {
+      const resultat_limites = await lecture_limites;
+      if (resultat_limites.ok) {
+        carte.addSource("limites", {type: "geojson", data: resultat_limites.contours});
+        carte.addLayer({
+          id: "limites_interieures", type: "line", source: "limites",
+          layout: {"line-join": "round"},
+          paint: {"line-color": couleur_limites, "line-width": epaisseur_limites_px}
+        }, avant);
+      } else {
+        console.warn(`Carte : tracé des ${limites.nom} impossible`, resultat_limites.erreur);
+      }
+    }
+
+    // Trace le contour du territoire par-dessus les carreaux et les limites interieures,
+    // sous les noms
+    if (contour) {
+      carte.addSource("territoire", {type: "geojson", data: contour});
+      carte.addLayer({
+        id: "contour_territoire", type: "line", source: "territoire",
+        layout: {"line-join": "round"},
+        paint: {"line-color": couleur_contour, "line-width": epaisseur_contour_px}
+      }, avant);
+    }
+
+    // Attend que tout soit dessine ; refuse une carte avec une erreur (fond manquant)
+    await attendre_carte(carte, "idle", erreurs);
+    if (erreurs.length > 0) throw new Error(message_erreur_carte(erreurs.at(-1)));
+    const carreaux = carte.queryRenderedFeatures({layers: ["carreaux_fond"]});
+
+    // Copie la carte en PNG et la place dans un SVG aux proportions de la carte
+    etape = "image de la carte";
+    const toile = carte.getCanvas();
+    const png = toile.toDataURL("image/png");
+    const svg = `<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='${largeur_carte_px}' height='${hauteur_carte_px}' viewBox='0 0 ${largeur_carte_px} ${hauteur_carte_px}'><image width='${largeur_carte_px}' height='${hauteur_carte_px}' preserveAspectRatio='none' xlink:href='${png}'/></svg>`;
+
+    return {
+      ok: true,
+      svg,
+      valeurs: legende_carte(conf, classes, cle_indicateur, fond, cadre, carreaux, avec_hachures, lissage, opacite)
+    };
+  } catch (erreur) {
+    console.error(`Carte : échec à l’étape «\u00a0${etape}\u00a0»`, erreur);
+    const raison = erreur.raison ?? null;
+    return {ok: false, raison, svg: null, valeurs: {"carte-disponible": false, "carte-raison": raison}};
+  } finally {
+    if (carte) carte.remove();
+    if (conteneur) conteneur.remove();
+  }
+}
+
+// Prepare les textes du bloc carte : titre,
+// libelle et taille des carreaux (suivie de "lisses" si la carte est lissee), bornes
+// et couleurs des classes, presence de carreaux imputes, source, QR code vers la
+// meme vue dans Cartofine (meme opacite)
+legende_carte = (conf, classes, cle_indicateur, fond, cadre, carreaux, avec_hachures, lissage, opacite) => {
+  // Retire du libelle son unite finale entre parentheses, comme "(%)", pour le titre,
+  // suivi de l'annee des donnees ; garde toute autre parenthese, comme "(femme)"
+  const libelle = typographier(conf.libelle);
+  const annee = conf.source.libelle.match(/\d{4}/)?.[0];
+  const unite = libelle.match(/\s*\(([^()]*)\)\s*$/);
+  const sans_unite = unite && unites_titre_carte.includes(unite[1]) ? libelle.slice(0, unite.index) : libelle;
+  // Attache les nombres au mot qui suit ("65 ans") et l'annee finale a "en" et au mot
+  // d'avant, par des espaces insecables : un titre sur deux lignes ne coupe pas
+  // "65 ans" et ne laisse pas "en 2021" seul sur la seconde ligne
+  const titre = (annee ? `${sans_unite} en ${annee}` : sans_unite)
+    .replace(/(\d) /g, "$1\u00a0")
+    .replace(/ en (\d{4})$/, "\u00a0en\u00a0$1");
+
+  // Lit la taille des carreaux de la carte dans leur niveau ("C200M"), la plus
+  // frequente, en metres ou en kilometres
+  const tailles = d3.rollups(
+    carreaux,
+    v => v.length,
+    f => Number(String(f.properties.GEO_OBJECT ?? "").match(/\d+/)?.[0])
+  ).filter(([taille]) => Number.isFinite(taille)).sort((a, b) => b[1] - a[1]);
+  const taille = tailles[0]?.[0];
+  const texte_taille = taille === undefined ? ""
+    : taille >= 1000 ? `carreaux de ${String(taille / 1000).replace(".", ",")}\u00a0km`
+    : `carreaux de ${taille}\u00a0m`;
+  const texte_carreaux = texte_taille !== "" && lissage ? `${texte_taille} lissés` : texte_taille;
+
+  // Ecrit la source en toutes lettres, sans l'annee ni la geographie, precedee du
+  // credit du fond
+  const source = conf.source.libelle
+    .replace(/\s+-\s+.*$/, "")
+    .replace(/\s+\d{4}\b/, "")
+    .replace(/\bRP\b/, "Recensement de la population (RP).")
+    .replace(/\bFilosofi\b/, "Fichier localisé social et fiscal (Filosofi).");
+
+  // Construit l'adresse de la meme vue dans Cartofine, sur un ecran de telephone
+  // (360 x 440 pixels) : zoom qui fait tenir toute la carte, arrondi au dixieme vers
+  // le bas, tuiles de 512 pixels
+  const [lon, lat] = cadre.centre;
+  const hauteur_m = cadre.largeur_m * hauteur_carte_px / largeur_carte_px;
+  const pixel_zoom_0 = 2 * Math.PI * rayon_terre * Math.cos(lat * Math.PI / 180) / 512;
+  const zoom = Math.floor(Math.min(
+    Math.log2(pixel_zoom_0 * 360 / cadre.largeur_m),
+    Math.log2(pixel_zoom_0 * 440 / hauteur_m)
+  ) * 10) / 10;
+  const ecrire = x => String(Number(x.toPrecision(15)));
+  const url = `https://www.insee.fr/fr/outil-interactif/7737357/map.html?indicator=${cle_indicateur}`
+    + `&background=${fond}&opacity=${opacite}&zoom=${zoom}`
+    + `&lng=${ecrire(lon)}&lat=${ecrire(lat)}&geoloc_indicator=null`;
+
+  return {
+    "carte-disponible": true,
+    "carte-titre": titre,
+    "carte-indicateur": libelle,
+    "carte-bornes": classes.bornes.map(formater_borne),
+    "carte-couleurs": classes.couleurs,
+    "carte-carreaux": texte_carreaux,
+    "carte-imputes": avec_hachures && carreaux.some(f => f.properties.OBS_STATUS === "I"),
+    "carte-avec-carreaux": carreaux.length > 0,
+    "carte-source": `© ${fonds_carte[fond].credit}-${source}`,
+    "qr-carte-svg": dessiner_qr(url)
+  };
+}
+```
+
+::: {.content-hidden when-format="html"}
+## Préparation du portrait
+:::
+
+```{ojs}
+//| label: preparation-portrait
+// Prepare les valeurs transmises a Typst et les graphiques, bloc par bloc ; les noms
+// des valeurs sont ceux des variables Typst
+preparer_portrait = (choix, zones, dossier, format) => {
+  const {territoire: zone_territoire, comparaison: zone_comparaison} = zones;
+  const de_zone = (z, id_tab) => dossier.filter(d => d.ID_TAB === id_tab && d.GEO_OBJECT === z.GEO_OBJECT && d.GEO === z.GEO);
+  const du_territoire = id_tab => de_zone(zone_territoire, id_tab);
+  const libelle_de = z => {
+    const trouve = liste_territoires.find(d => d.GEO_OBJECT === z.GEO_OBJECT && d.GEO === z.GEO);
+    return trouve ? typographier(trouve.GEO_LABEL) : "";
+  };
+  const avec_comparaison = choix.GEO_OBJECT !== "FRANCE";
+  const valeurs = {"format-portrait": format};
+  const graphiques = {};
+
+  // Lit le nom de la zone de comparaison
+  const libelle_comparaison = libelle_de(zone_comparaison);
+
+  // Decide du nombre de pages : deux a partir de 2 000 habitants, au millesime le plus
+  // recent ; s'arrete si la population n'a pas deux millesimes (evolution impossible)
+  const population = du_territoire("POP_T1").filter(d => d.TAB_MEASURE === "POP")
+    .sort((a, b) => b.TIME_PERIOD.localeCompare(a.TIME_PERIOD));
+  if (population.length < 2) throw new Error("moins de deux millésimes de population");
+  const deux_pages = population[0].OBS_VALUE >= 2000;
+  valeurs["deux-pages"] = deux_pages;
+
+  // En-tete
+  const libelle_territoire = typographier(choix.GEO_LABEL);
+  valeurs["nom-territoire"] = libelle_territoire;
+  valeurs["nom-court"] = choix.GEO_OBJECT === "EPCI" ? abreger_epci(libelle_territoire) : libelle_territoire;
+  // Ecrit le code precede du type de territoire, en minuscules ("code bassin de vie
+  // : 44109") : plusieurs types de territoire partagent un meme code ; rien pour la
+  // France
+  const type_territoire = liste_niveaux.find(n => n.GEO_OBJECT === choix.GEO_OBJECT)?.NOM ?? choix.GEO_OBJECT;
+  valeurs["code-territoire"] = choix.GEO_OBJECT === "FRANCE"
+    ? ""
+    : `code ${type_territoire.charAt(0).toLowerCase()}${type_territoire.slice(1)}\u00a0: ${choix.GEO}`;
+
+  // Pied de page : QR code vers le dossier complet du territoire et fin du texte
+  const geo_insee = choix.GEO_OBJECT === "FRANCE"
+    ? (choix.GEO === "F" ? "FE-1" : "METRO-1")
+    : choix.GEO_OBJECT === "ARM" ? `COM-${choix.GEO}` : `${choix.GEO_OBJECT}-${choix.GEO}`;
+  valeurs["qr-svg"] = dessiner_qr(`https://www.insee.fr/fr/statistiques/2011101?geo=${geo_insee}`);
+  const textes_pied = {
+    COM: "sur votre commune", ARM: "sur votre arrondissement", ARR: "sur votre arrondissement",
+    EPCI: "sur votre intercommunalité", DEP: "sur votre département", REG: "sur votre région",
+    FRANCE: "sur la France", ZE2020: "sur votre zone d’emploi", BV2022: "sur votre bassin de vie",
+    UU2020: "sur votre unité urbaine", AAV2020: "sur votre aire d’attraction des villes"
+  };
+  valeurs["texte-pied-territoire"] = choix.GEO_OBJECT === "FRANCE" && choix.GEO === "FM"
+    ? "sur la France métropolitaine" : textes_pied[choix.GEO_OBJECT];
+
+  // Population : population la plus recente et evolution depuis le millesime precedent
+  const [y1, y2] = population;
+  const evolution = (y1.OBS_VALUE / y2.OBS_VALUE - 1) * 100;
+  valeurs["pop-y1"] = separer_milliers(y1.OBS_VALUE);
+  valeurs["millesime-y1"] = y1.TIME_PERIOD;
+  valeurs["taille-pop-y1"] = y1.OBS_VALUE >= 1e7 ? 90 : 100;
+  valeurs["millesime-y2"] = y2.TIME_PERIOD;
+  // Ecrit l'evolution avec son signe, sauf quand elle s'arrondit a 0,0 %
+  const evolution_texte = une_decimale(Math.abs(evolution));
+  const signe = evolution_texte === "0,0" ? "" : evolution > 0 ? "+" : "\u2212";
+  valeurs["evolution"] = `${signe}${evolution_texte}\u00a0%`;
+
+  // Pyramide : part de chaque tranche de 5 ans parmi les personnes du meme sexe et de
+  // la meme zone, au millesime le plus recent
+  const lignes_pyramide = [
+    ...de_zone(zone_territoire, "PYRAMIDE").map(d => ({...d, zone: "territoire"})),
+    ...de_zone(zone_comparaison, "PYRAMIDE").map(d => ({...d, zone: "comparaison"}))
+  ];
+  if (!lignes_pyramide.some(d => d.zone === "territoire")) {
+    throw new Error("pyramide des âges vide");
+  }
+  const millesime_pyramide = millesime_max(lignes_pyramide);
+  const cumuls = d3.rollup(
+    lignes_pyramide
+      .filter(d => d.TIME_PERIOD === millesime_pyramide)
+      .map(d => {
+        const position = d.TAB_MEASURE.indexOf("_");
+        return {zone: d.zone, SEX: d.TAB_MEASURE.slice(0, position), AGE: d.TAB_MEASURE.slice(position + 1), OBS_VALUE: d.OBS_VALUE};
+      })
+      .filter(d => /^Y[0-9]+$|^Y_GE100$/.test(d.AGE))
+      .map(d => {
+        const age = d.AGE === "Y_GE100" ? 100 : Number(d.AGE.slice(1));
+        return {...d, tranche: Math.min(Math.floor(age / 5) * 5, 100)};
+      }),
+    v => d3.sum(v, d => d.OBS_VALUE),
+    d => d.zone, d => d.SEX, d => d.tranche
+  );
+  const pyramide = [];
+  for (const [zone, par_sexe] of cumuls) {
+    for (const [SEX, par_tranche] of par_sexe) {
+      const total = d3.sum(par_tranche.values());
+      for (const [tranche, population_tranche] of par_tranche) {
+        pyramide.push({zone, SEX, tranche, part: population_tranche / total * 100});
+      }
+    }
+  }
+  const part_la_plus_grande = d3.max(pyramide, d => d.part);
+  const pas = [2, 5, 10, 20, 25].find(e => Math.ceil(part_la_plus_grande / e) <= 6);
+  const part_max = Math.ceil(part_la_plus_grande / pas) * pas;
+  // Laisse au centre du graphique la colonne des ages, large de 11 % de la plus
+  // grande graduation (5,5 % de chaque cote)
+  const demi_colonne = 0.055 * part_max;
+  const donnees_pyramide = pyramide.map(d => {
+    const sens = d.SEX === "M" ? -1 : 1;
+    return {...d, position: d.tranche / 5, bord: sens * demi_colonne, bout: sens * (demi_colonne + d.part)};
+  });
+  graphiques["tmp/pyramide.svg"] = en_svg(graphique_pyramide({
+    donnees: donnees_pyramide, part_max, pas, demi_colonne, avec_comparaison
+  }));
+  valeurs["millesime-pyramide"] = millesime_pyramide;
+  valeurs["comparaison-pyramide"] = avec_comparaison ? libelle_comparaison : "";
+
+  // Trajets domicile-travail : trois poles recalcules pour faire 100 %. Donne le pole
+  // de chaque mode : vehicules motorises (voiture, deux-roues motorise), transports en
+  // commun, mode doux (marche, velo)
+  const poles_trajets = {
+    POP_TRANS_5: "voiture", POP_TRANS_4: "voiture", POP_TRANS_6: "commun",
+    POP_TRANS_2: "douce", POP_TRANS_3: "douce"
+  };
+  const trajets = garder_recent(du_territoire("ACT_G2").filter(d => d.TAB_MEASURE in poles_trajets));
+  const trajets_disponibles = trajets.length === Object.keys(poles_trajets).length && trajets.every(d => d.OBS_VALUE !== null);
+  const parts_trajets = {voiture: "", commun: "", douce: ""};
+  if (trajets_disponibles && d3.sum(trajets, d => d.OBS_VALUE) === 0) {
+    for (const pole in parts_trajets) parts_trajets[pole] = "0\u00a0%";
+  } else if (trajets_disponibles) {
+    const noms_poles = ["voiture", "commun", "douce"];
+    const effectifs = noms_poles.map(p => d3.sum(trajets.filter(d => poles_trajets[d.TAB_MEASURE] === p), d => d.OBS_VALUE));
+    const total = d3.sum(effectifs);
+    const parts = repartir(effectifs.map(e => e / total * 100), 100);
+    noms_poles.forEach((p, i) => parts_trajets[p] = `${parts[i]}\u00a0%`);
+  }
+  // Prend l'annee du territoire, ou a defaut la plus recente des zones lues, pour que
+  // le titre garde son annee meme sans donnees
+  valeurs["millesime-trajets"] = millesime_max(trajets) || millesime_max(dossier.filter(d => d.ID_TAB === "ACT_G2"));
+  valeurs["trajets-disponibles"] = trajets_disponibles;
+  valeurs["part-voiture"] = parts_trajets.voiture;
+  valeurs["part-commun"] = parts_trajets.commun;
+  valeurs["part-douce"] = parts_trajets.douce;
+
+  // Naissances et deces, toutes annees
+  const naissances = du_territoire("RFD_G1")
+    .filter(d => ["LVB", "DTH"].includes(d.TAB_MEASURE))
+    .map(d => ({...d, annee: Number(d.TIME_PERIOD)}))
+    .sort((a, b) => a.annee - b.annee);
+  if (naissances.length === 0) throw new Error("naissances et décès absents");
+  graphiques["tmp/naissances_deces.svg"] = en_svg(graphique_naissances(naissances));
+
+  // Lieu de travail : part des actifs ayant un emploi qui travaillent dans leur
+  // commune, parmi ceux qui y travaillent et ceux qui travaillent ailleurs
+  const codes_travail = ["POP_WORK_AREA_10", "POP_WORK_AREA_20_30"];
+  const travail = garder_recent(du_territoire("ACT_T4").filter(d => codes_travail.includes(d.TAB_MEASURE)));
+  if (travail.length !== 2 || travail.some(d => d.OBS_VALUE === null)) {
+    throw new Error("lieu de travail des actifs incomplet");
+  }
+  const valeur_travail = code => travail.find(d => d.TAB_MEASURE === code).OBS_VALUE;
+  const nb_dans_commune = valeur_travail(codes_travail[0]);
+  const nb_actifs = nb_dans_commune + valeur_travail(codes_travail[1]);
+  const avec_actifs = nb_actifs > 0;
+  // Arrondit la part une seule fois, au pourcentage entier affiche : le texte et la
+  // barre montrent la meme valeur ; la barre recoit la part entre 0 et 1
+  const pourcentage_dans_commune = avec_actifs ? Math.round(nb_dans_commune / nb_actifs * 100) : 0;
+  valeurs["millesime-travail"] = travail[0].TIME_PERIOD;
+  valeurs["avec-actifs"] = avec_actifs;
+  valeurs["part-dans-commune"] = avec_actifs ? `${pourcentage_dans_commune}\u00a0%` : "";
+  valeurs["valeur-dans-commune"] = pourcentage_dans_commune / 100;
+  valeurs["phrases-travail"] = choix.GEO_OBJECT === "ARM"
+    ? ["des actifs de 15 ans ou plus ayant un emploi", "travaillent dans leur arrondissement", "dans l’arrondissement"]
+    : ["des actifs de 15 ans ou plus ayant un emploi", "travaillent dans leur commune de résidence", "dans la commune"];
+
+  // Page 2, seulement a partir de 2 000 habitants
+  if (deux_pages) {
+    // Entreprises : creations et creations d'entreprises individuelles, a l'annee la
+    // plus recente des zones lues ; DS_SIDE_CREA_COM ecrit les annees sans creation,
+    // une ligne absente compte quand meme pour 0
+    const toutes_creations = dossier.filter(d => d.ID_TAB === "DEN_T1" && d.TAB_MEASURE === "BURE");
+    const millesime_creations = millesime_max(toutes_creations);
+    const creations = du_territoire("DEN_T1").filter(d => d.TIME_PERIOD === millesime_creations);
+    const nb_creations = d3.sum(creations.filter(d => d.TAB_MEASURE === "BURE"), d => d.OBS_VALUE);
+    const ligne_ei = creations.find(d => d.TAB_MEASURE === "BURE_LEGAL_FORM_10");
+    const creations_ei = ligne_ei ? ligne_ei.OBS_VALUE : 0;
+    valeurs["creations"] = separer_milliers(nb_creations);
+    valeurs["mot-creations"] = accorder(nb_creations, "création", "créations");
+    valeurs["millesime-creations"] = millesime_creations;
+    valeurs["creations-ei"] = creations_ei === null ? "" : separer_milliers(creations_ei);
+    valeurs["mot-creations-ei"] = creations_ei === null ? "" : accorder(creations_ei, "entreprise individuelle", "entreprises individuelles");
+
+    // Groupes socioprofessionnels : part de chaque groupe parmi les 15 ans ou plus ;
+    // les libelles portent leurs retours a la ligne dans le graphique
+    const libelles_pcs = {
+      POP_AGE_Y_GE15_PCS_1: "Agriculteurs",
+      POP_AGE_Y_GE15_PCS_2: "Artisans, commerçants\net chefs d’entreprise",
+      POP_AGE_Y_GE15_PCS_3: "Cadres et professions\nintellectuelles supérieures",
+      POP_AGE_Y_GE15_PCS_4: "Professions intermédiaires",
+      POP_AGE_Y_GE15_PCS_5: "Employés",
+      POP_AGE_Y_GE15_PCS_6: "Ouvriers",
+      POP_AGE_Y_GE15_PCS_7: "Retraités",
+      POP_AGE_Y_GE15_PCS_9: "Autres inactifs"
+    };
+    const pcs = garder_recent(du_territoire("POP_T7"));
+    const ligne_15_ans_plus = pcs.find(d => d.TAB_MEASURE === "POP_AGE_Y_GE15");
+    if (!ligne_15_ans_plus || ligne_15_ans_plus.OBS_VALUE === null) {
+      throw new Error("groupes socioprofessionnels incomplets");
+    }
+    const total_15_ans_plus = ligne_15_ans_plus.OBS_VALUE;
+    graphiques["tmp/pcs.svg"] = en_svg(graphique_pcs(
+      pcs.filter(d => d.TAB_MEASURE in libelles_pcs)
+        .map(d => ({libelle: libelles_pcs[d.TAB_MEASURE], part: d.OBS_VALUE / total_15_ans_plus * 100}))
+    ));
+    valeurs["millesime-pcs"] = pcs[0].TIME_PERIOD;
+
+    // Emplois par secteur, du territoire et de la zone de comparaison ; les libelles
+    // portent leurs retours a la ligne dans le graphique
+    const libelles_secteurs = {
+      NBEMP_EMP_ACTIVITY_AZ: "Agriculture",
+      NBEMP_EMP_ACTIVITY_BE: "Industrie",
+      NBEMP_EMP_ACTIVITY_FZ: "Construction",
+      NBEMP_EMP_ACTIVITY_GU: "Commerce, transports\net services divers",
+      NBEMP_EMP_ACTIVITY_OQ: "Administration publique,\nenseignement, santé,\naction sociale"
+    };
+    // Donne les zones comparees dans les blocs emplois et proprietaires : le territoire
+    // et, sauf pour la France, sa zone de comparaison
+    const zones_comparees = avec_comparaison
+      ? [["territoire", zone_territoire], ["comparaison", zone_comparaison]]
+      : [["territoire", zone_territoire]];
+    const lignes_emplois = zones_comparees.flatMap(([zone, z]) => de_zone(z, "EMP_T8").map(d => ({...d, zone})));
+    const millesime_emplois = millesime_max(lignes_emplois);
+    const emplois = lignes_emplois.filter(d => d.TIME_PERIOD === millesime_emplois);
+    for (const [zone] of zones_comparees) {
+      if (emplois.filter(d => d.zone === zone).length !== 6) {
+        throw new Error("emplois par secteur incomplets pour le territoire ou sa zone de comparaison");
+      }
+    }
+    const total_zone = zone => emplois.find(d => d.zone === zone && d.TAB_MEASURE === "NBEMP").OBS_VALUE;
+    graphiques["tmp/emplois.svg"] = en_svg(graphique_emplois({
+      donnees: emplois.filter(d => d.TAB_MEASURE !== "NBEMP")
+        .map(d => ({zone: d.zone, secteur: libelles_secteurs[d.TAB_MEASURE], part: d.OBS_VALUE / total_zone(d.zone) * 100})),
+      secteurs: Object.values(libelles_secteurs)
+    }));
+    const total_emplois = Math.round(total_zone("territoire"));
+    valeurs["millesime-emplois"] = millesime_emplois;
+    valeurs["total-emplois"] = separer_milliers(total_emplois);
+    valeurs["mot-emplois"] = accorder(total_emplois, "emploi", "emplois");
+    valeurs["nom-comparaison-emplois"] = avec_comparaison ? libelle_comparaison : "";
+
+    // Equipements : ecoles, colleges et lycees. DS_BPE n'ecrit pas les types
+    // d'equipement absents d'un territoire : un type absent compte pour 0, et l'annee
+    // est prise sur toutes les zones lues, pour en avoir une meme sans aucune ecole
+    const codes_ecoles = ["C107", "C108", "C109"].map(c => `FACILITIES_FACILITY_TYPE_${c}`);
+    const codes_colleges = ["FACILITIES_FACILITY_TYPE_C201"];
+    const codes_lycees = ["C301", "C302", "C303", "C304", "C305"].map(c => `FACILITIES_FACILITY_TYPE_${c}`);
+    const millesime_equipements = millesime_max(dossier.filter(d => d.ID_TAB === "EQUIP_T3"));
+    const equipements = du_territoire("EQUIP_T3").filter(d => d.TIME_PERIOD === millesime_equipements);
+    const compter = codes => d3.sum(equipements.filter(d => codes.includes(d.TAB_MEASURE)), d => d.OBS_VALUE);
+    const [nb_ecoles, nb_colleges, nb_lycees] = [compter(codes_ecoles), compter(codes_colleges), compter(codes_lycees)];
+    valeurs["millesime-equipements"] = millesime_equipements;
+    valeurs["nb-ecoles"] = separer_milliers(nb_ecoles);
+    valeurs["mot-ecoles"] = accorder(nb_ecoles, "école", "écoles");
+    valeurs["nb-colleges"] = separer_milliers(nb_colleges);
+    valeurs["mot-colleges"] = accorder(nb_colleges, "collège", "collèges");
+    valeurs["nb-lycees"] = separer_milliers(nb_lycees);
+    valeurs["mot-lycees"] = accorder(nb_lycees, "lycée", "lycées");
+
+    // Salaires : salaire net mensuel moyen du territoire et de la zone de comparaison
+    const mesure_salaire = d => d.TAB_MEASURE === "SALAIRE_NET_EQTP_MENSUEL_MOYENNE";
+    const salaire = garder_recent(du_territoire("SAL_G1").filter(mesure_salaire))[0];
+    const salaire_comparaison = garder_recent(de_zone(zone_comparaison, "SAL_G1").filter(mesure_salaire))[0];
+    const avec_salaire = salaire !== undefined && salaire.OBS_VALUE !== null;
+    const avec_salaire_comparaison = avec_comparaison && salaire_comparaison !== undefined && salaire_comparaison.OBS_VALUE !== null;
+    // Arrondit chaque salaire une seule fois, a l'euro affiche : le texte et la barre
+    // montrent la meme valeur
+    const montant = avec_salaire ? Math.round(salaire.OBS_VALUE) : null;
+    const montant_comparaison = avec_salaire_comparaison ? Math.round(salaire_comparaison.OBS_VALUE) : null;
+    const en_euros = x => `${separer_milliers(x)}\u00a0€`;
+    valeurs["titre-salaires"] = salaire ? `Salaires nets en ${salaire.TIME_PERIOD}` : "Salaires nets";
+    valeurs["salaire"] = avec_salaire ? en_euros(montant) : "";
+    valeurs["salaire-comparaison"] = avec_salaire_comparaison ? en_euros(montant_comparaison) : "";
+    valeurs["valeur-salaire"] = montant;
+    valeurs["valeur-salaire-comparaison"] = montant_comparaison;
+    valeurs["nom-comparaison-salaires"] = libelle_comparaison;
+
+    // Pauvrete : taux de pauvrete du territoire et de sa zone de comparaison. Compare a
+    // la zone de comparaison si elle a un taux au millesime le plus recent, a la France
+    // metropolitaine sinon (et pour la France)
+    const mesure_pauvrete = d => d.TAB_MEASURE === "PR_MD60";
+    const taux_recent = zone => garder_recent(de_zone(zone, "REV_T1").filter(mesure_pauvrete))[0];
+    const pauvrete = taux_recent(zone_territoire);
+    const taux_comparaison = zone_comparaison.GEO_OBJECT === "FRANCE" ? undefined : taux_recent(zone_comparaison);
+    const comparaison_avec_taux = taux_comparaison !== undefined && taux_comparaison.OBS_VALUE !== null;
+    const pauvrete_comparaison = comparaison_avec_taux ? taux_comparaison : taux_recent({GEO_OBJECT: "FRANCE", GEO: "FM"});
+    if (pauvrete_comparaison === undefined || pauvrete_comparaison.OBS_VALUE === null) {
+      throw new Error("taux de pauvreté de la France métropolitaine absent");
+    }
+    const avec_taux = pauvrete !== undefined && pauvrete.OBS_VALUE !== null;
+    // Arrondit chaque taux une seule fois, a la decimale affichee : le texte et la
+    // barre montrent la meme valeur
+    const arrondir_taux = x => Number(x.toFixed(1));
+    const taux = avec_taux ? arrondir_taux(pauvrete.OBS_VALUE) : null;
+    const taux_comparaison_arrondi = arrondir_taux(pauvrete_comparaison.OBS_VALUE);
+    const en_taux = x => `${une_decimale(x)}\u00a0%`;
+    valeurs["nom-comparaison-revenus"] = comparaison_avec_taux ? libelle_comparaison : "France métropolitaine";
+    valeurs["titre-pauvrete"] = `Taux de pauvreté en ${pauvrete_comparaison.TIME_PERIOD}`;
+    valeurs["taux-pauvrete"] = avec_taux ? en_taux(taux) : "";
+    valeurs["taux-pauvrete-france"] = en_taux(taux_comparaison_arrondi);
+    valeurs["valeur-pauvrete"] = taux;
+    valeurs["valeur-pauvrete-france"] = taux_comparaison_arrondi;
+    valeurs["pauvrete-france-seule"] = choix.GEO_OBJECT === "FRANCE";
+
+    // Familles : repartition de dix silhouettes d'enfants par type de famille
+    const enfants = garder_recent(du_territoire("FAMILLES"));
+    const type_famille = {TFN_221: "traditionnelle", TFN_11: "monoparentale", TFN_12: "monoparentale", TFN_222: "recomposee"};
+    const types = ["traditionnelle", "monoparentale", "recomposee"];
+    const nb_enfants = types.map(t => d3.sum(enfants.filter(d => type_famille[d.TAB_MEASURE] === t), d => d.OBS_VALUE));
+    const total_enfants = d3.sum(nb_enfants);
+    const silhouettes = total_enfants > 0 ? repartir(nb_enfants.map(n => n / total_enfants * 10), 10) : [0, 0, 0];
+    // Prend l'annee du territoire, ou a defaut la plus recente des zones lues, pour que
+    // le titre garde son annee meme sans donnees
+    valeurs["millesime-familles"] = millesime_max(enfants) || millesime_max(dossier.filter(d => d.ID_TAB === "FAMILLES"));
+    valeurs["familles-disponibles"] = total_enfants > 0;
+    valeurs["nb-traditionnelle"] = silhouettes[0];
+    valeurs["nb-monoparentale"] = silhouettes[1];
+    valeurs["nb-recomposee"] = silhouettes[2];
+
+    // Proprietaires : part des proprietaires parmi les residences principales
+    const codes_statut = ["DWELLINGS_OCS_DW_MAIN_TSH_100", "DWELLINGS_OCS_DW_MAIN_TSH_200", "DWELLINGS_OCS_DW_MAIN_TSH_300"];
+    const lignes_proprietaires = zones_comparees.flatMap(([zone, z]) => de_zone(z, "LOG_T10")
+      .filter(d => codes_statut.includes(d.TAB_MEASURE)).map(d => ({...d, zone})));
+    const millesime_proprietaires = millesime_max(lignes_proprietaires);
+    const proprietaires = lignes_proprietaires.filter(d => d.TIME_PERIOD === millesime_proprietaires);
+    for (const [zone] of zones_comparees) {
+      const lignes_zone = proprietaires.filter(d => d.zone === zone);
+      if (lignes_zone.length !== 3 || lignes_zone.some(d => d.OBS_VALUE === null)) {
+        throw new Error("résidences principales incomplètes pour le territoire ou sa zone de comparaison");
+      }
+    }
+    const part_proprietaires_zone = zone => {
+      const lignes_zone = proprietaires.filter(d => d.zone === zone);
+      return lignes_zone.find(d => d.TAB_MEASURE === codes_statut[0]).OBS_VALUE / d3.sum(lignes_zone, d => d.OBS_VALUE);
+    };
+    const avec_residences = d3.sum(proprietaires.filter(d => d.zone === "territoire"), d => d.OBS_VALUE) > 0;
+    // Arrondit chaque part une seule fois, au pourcentage entier affiche : le texte et
+    // la barre montrent la meme valeur ; rien sans residence principale
+    const pourcentage_proprietaires = avec_residences ? Math.round(part_proprietaires_zone("territoire") * 100) : 0;
+    const pourcentage_proprietaires_comparaison = !avec_residences ? 0
+      : avec_comparaison ? Math.round(part_proprietaires_zone("comparaison") * 100) : pourcentage_proprietaires;
+    valeurs["millesime-proprietaires"] = millesime_proprietaires;
+    valeurs["avec-residences"] = avec_residences;
+    valeurs["part-proprietaires"] = avec_residences ? `${pourcentage_proprietaires}\u00a0%` : "";
+    valeurs["part-proprietaires-comparaison"] = avec_residences ? `${pourcentage_proprietaires_comparaison}\u00a0%` : "";
+    valeurs["valeur-proprietaires"] = pourcentage_proprietaires;
+    valeurs["valeur-proprietaires-comparaison"] = pourcentage_proprietaires_comparaison;
+    valeurs["nom-comparaison-proprietaires"] = libelle_comparaison;
+    valeurs["proprietaires-france-seule"] = !avec_comparaison;
+  }
+
+  return {valeurs, graphiques};
+}
+```

@@ -1,0 +1,13 @@
+# Fichiers de RStudio et de R
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+# Fichiers ecrits par Quarto pendant le rendu de la page
+/.quarto/
+**/*.quarto_ipynb
+*.rmarkdown
+*_files/
+output/
+# PDF de test enregistres a la racine du projet
+/*.pdf

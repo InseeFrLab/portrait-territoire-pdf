@@ -1,0 +1,85 @@
+# Publie la page web du portrait sur GitHub Pages a chaque push sur la branche main :
+# rend index.qmd avec Quarto, puis met en ligne la page et ses fichiers
+name: Publication de la page
+
+# Lance la publication a chaque push sur main, ou a la main depuis l'onglet Actions
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Donne au workflow le droit de lire le projet et de publier sur GitHub Pages
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# Laisse passer une seule publication a la fois, sans interrompre celle en cours
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+# Liste les packages R lus au rendu de la page, separes par des virgules
+env:
+  PAQUETS_R: "dplyr, here, jsonlite, knitr, purrr, readr, rmarkdown, sf, tibble"
+
+jobs:
+  rendu:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Récupère le projet
+        uses: actions/checkout@v4
+
+      # Installe R, avec les packages deja compiles de Posit Public Package Manager
+      - name: Installe R
+        uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: true
+
+      # Installe les packages lus au rendu de la page, avec les bibliotheques systeme
+      # dont ils ont besoin (GDAL, GEOS et PROJ pour sf) ; les garde en cache d'une
+      # publication a l'autre
+      - name: Installe les packages R
+        uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          packages: ${{ env.PAQUETS_R }}
+
+      # Installe Quarto, a sa derniere version publiee
+      - name: Installe Quarto
+        uses: quarto-dev/quarto-actions/setup@v2
+
+      # Ecrit dans le journal les versions des outils du rendu : Quarto, R, packages
+      # lus au rendu et bibliotheques de sf (dont GDAL)
+      - name: Écrit les versions des outils du rendu
+        run: |
+          echo "Quarto $(quarto --version)"
+          Rscript -e 'paquets <- strsplit(Sys.getenv("PAQUETS_R"), "[,[:space:]]+")[[1]]; cat(R.version.string, sep = "\n"); cat(sprintf("%s %s", paquets, vapply(paquets, \(p) as.character(utils::packageVersion(p)), "")), sep = "\n"); print(sf::sf_extSoftVersion())'
+
+      - name: Rend la page
+        run: quarto render index.qmd
+
+      # Garde seulement la page et ses bibliotheques (index_files/), dans public/
+      - name: Rassemble la page dans public/
+        run: |
+          mkdir -p public
+          cp -r output/index.html output/index_files public/
+
+      - name: Prépare la mise en ligne
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+  publication:
+    needs: rendu
+    runs-on: ubuntu-latest
+    # Donne l'adresse de la page publiee, affichee dans l'onglet Actions
+    environment:
+      name: github-pages
+      url: ${{ steps.mise-en-ligne.outputs.page_url }}
+    steps:
+      - name: Met la page en ligne
+        id: mise-en-ligne
+        uses: actions/deploy-pages@v4

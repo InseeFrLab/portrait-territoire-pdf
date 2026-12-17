@@ -1,0 +1,11 @@
+# Ecrit la page rendue dans output/ ; la publication la copie ensuite dans public/
+project:
+  title: "Générateur de portrait de territoire imprimable"
+  output-dir: output
+
+# Masque le code, les messages et les avertissements des blocs : la page n'affiche
+# que ce qu'ils produisent
+execute:
+  echo: false
+  message: false
+  warning: false
