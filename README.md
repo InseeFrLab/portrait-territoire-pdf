@@ -1,4 +1,4 @@
-<img width="993" height="324" alt="image" src="https://github.com/user-attachments/assets/76da42d1-0a7e-4c02-9e41-7133a22a3260" /># Portrait de territoire imprimable
+# Portrait de territoire imprimable
 
 🚀 [Lien vers l'outil](https://inseefrlab.github.io/portrait-territoire-pdf/)
 
