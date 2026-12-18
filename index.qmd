@@ -1251,9 +1251,12 @@ graphique_pyramide = ({donnees, part_max, pas, demi_colonne, avec_comparaison}) 
     x: {domain: [-1.1 * (part_max + demi_colonne), 1.1 * (part_max + demi_colonne)]},
     y: {domain: [-0.6, 20.6], axis: null},
     marks: [
-      Plot.gridX(ticks, {...trait_grille, strokeDasharray: "6,6"}),
+      // Retire le pointille du 0 de chaque cote, qui donne aux barres un bord irregulier
+      Plot.gridX(ticks.filter(t => Math.abs(t) > demi_colonne), {...trait_grille, strokeDasharray: "6,6"}),
       Plot.rect(territoire, {
-        x1: "bord", x2: "bout", y1: d => d.position - 0.5, y2: d => d.position + 0.5,
+        x1: "bord", x2: "bout",
+        // Réduit la hauteur (< 0.5) en haut et en bas pour créer un espace transparent fin. A ajuster ?
+        y1: d => d.position - 0.48, y2: d => d.position + 0.48,
         fill: d => couleurs_barres[d.SEX]
       }),
       avec_comparaison ? Plot.line(comparaison, {
