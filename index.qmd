@@ -1254,13 +1254,11 @@ graphique_pyramide = ({donnees, part_max, pas, demi_colonne, avec_comparaison}) 
       // Retire le pointille du 0 de chaque cote, qui donne aux barres un bord irregulier
       Plot.gridX(ticks.filter(t => Math.abs(t) > demi_colonne), {...trait_grille, strokeDasharray: "6,6"}),
       Plot.rect(territoire, {
-        x1: "bord", x2: "bout", y1: d => d.position - 0.5, y2: d => d.position + 0.5,
+        x1: "bord", x2: "bout",
+        // Réduit la hauteur (< 0.5) en haut et en bas pour créer un espace transparent fin. A ajuster ?
+        y1: d => d.position - 0.48, y2: d => d.position + 0.48,
         fill: d => couleurs_barres[d.SEX]
       }),
-      // Borde chaque barre d'un trait blanc de 2 pt sur l'A0 (0,5 pt en A4) en haut et
-      // en bas : deux barres qui se touchent partagent le meme trait
-      Plot.ruleY(territoire, {y: d => d.position - 0.5, x1: "bord", x2: "bout", stroke: "white", strokeWidth: 2}),
-      Plot.ruleY(territoire, {y: d => d.position + 0.5, x1: "bord", x2: "bout", stroke: "white", strokeWidth: 2}),
       avec_comparaison ? Plot.line(comparaison, {
         x: "bout", y: "position", z: "SEX", stroke: d => couleurs_lignes[d.SEX], strokeWidth: 3.84
       }) : null,
